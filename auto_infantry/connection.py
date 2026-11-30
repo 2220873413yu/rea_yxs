@@ -74,6 +74,7 @@ class Connection:
         self.beacon_generation = 0
         self.trial_generation = 0
         self.report_generation = 0
+        self.city_repair_installed = False
         self.response_log = None
         self.league_query_installed = False
         self.map_index_installed = False
@@ -224,6 +225,10 @@ class Connection:
             self.script.exports_sync.query((ROOT / 'beacon_runtime.lua').read_text(encoding='utf-8'))
             self.script.exports_sync.query((ROOT / 'beacon_actions.lua').read_text(encoding='utf-8'))
             self.script.exports_sync.query((ROOT / 'report_runtime.lua').read_text(encoding='utf-8'))
+            if not SECONDARY:
+                # Observe city sends before the user starts a run; unsupported city modules cannot block connection.
+                with contextlib.suppress(Exception):
+                    self.city_repair_call('install')
             return initial
         except Exception:
             self.close()
@@ -1186,9 +1191,41 @@ class Connection:
         """Receive all eligible ground-world report rewards only after a fresh list and explicit timer permission."""
         return self.report_request('claim',generation,cancelled)
 
+    def set_city_repair_enabled(self, enabled):
+        """Return the bridge generation for this explicit repair and diamond authorization."""
+        if self.script is None or SECONDARY:
+            if enabled:
+                raise RuntimeError('请先连接主雷电地图')
+            return None
+        return self.script.exports_sync.setcityrepairenabled(bool(enabled))
+
+    def city_repair_call(self, operation, generation=None):
+        """Dispatch one fixed city operation; only repair and speed can spend and both are gated."""
+        if SECONDARY or operation not in {'install', 'query', 'repair', 'speed', 'status', 'reset'}:
+            raise ValueError('Invalid main-city operation')
+        spending = operation in {'repair', 'speed'}
+        if spending and type(generation) is not int:
+            raise ValueError('City repair approval is missing')
+        with self.lock:
+            if not self.city_repair_installed:
+                source = (ROOT / 'city_repair_runtime.lua').read_text(encoding='utf-8')
+                if self.script.exports_sync.query(source) != 'city_repair_installed':
+                    raise RuntimeError('城防监听未安装')
+                self.city_repair_installed = True
+            if operation == 'install':
+                return None
+            if operation in {'status', 'reset'}:
+                source = f'return REA_CITY_REPAIR.{operation}()'
+            else:
+                source = f'return REA_CITY_REPAIR.start("{operation}")'
+            value = self.script.exports_sync.query(source, 'city_repair' if spending else False, 1, generation)
+            return json.loads(value)
+
     def close(self):
         """Remove the caller API, detach hooks, and release the process even after an RPC failure."""
         if self.script is not None:
+            with contextlib.suppress(Exception):
+                self.set_city_repair_enabled(False)
             # Restore native browsing before other feature teardown can fail independently.
             with contextlib.suppress(Exception):
                 self.script.exports_sync.query('if REA_PLAYER_QUERY_UI then REA_PLAYER_QUERY_UI.close()end;return "profile_ui_restored"')
@@ -1202,6 +1239,10 @@ class Connection:
                 self.set_trial_enabled(False)
                 self.set_report_enabled(False)
                 self.script.exports_sync.bindsession(False)
+                if not SECONDARY:
+                    with contextlib.suppress(Exception):
+                        self.script.exports_sync.query('if REA_CITY_REPAIR then REA_CITY_REPAIR.close();'
+                                                       'REA_CITY_REPAIR=nil end; return "city_repair_closed"')
                 if not self.preserve_reconnect:
                     self.script.exports_sync.query('if REA_HUNT_RECONNECT then REA_HUNT_RECONNECT.close();REA_HUNT_RECONNECT=nil end;return "reconnect_witness_closed"')
                 self.script.exports_sync.query('if REA_PLAYER_QUERY_UI then REA_PLAYER_QUERY_UI.close()end;REA_MAP_INDEX=nil;REA_LEAGUE_QUERY=nil;REA_PLAYER_QUERY=nil;REA_REPORT=nil;if REA_TRIAL then REA_TRIAL.close();REA_TRIAL=nil end;'
@@ -1220,6 +1261,7 @@ class Connection:
                 with contextlib.suppress(Exception):
                     self.script.unload()
                 self.script = None
+                self.city_repair_installed = False
         if self.session is not None:
             with contextlib.suppress(Exception):
                 self.session.detach()

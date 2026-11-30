@@ -18,6 +18,7 @@ from collection_teams_panel import CollectionTeamsPanel
 from monster_panel import MonsterPanel
 from league_panel import LeaguePanel
 from beacon_panel import BeaconPanel
+from battle_mode_panel import BattleModePanel
 from collection_display import display_time
 from login_session import LoginSession, account_label
 from account_dialog import AccountDialog
@@ -128,6 +129,8 @@ class App:
         self.hero_panel = HeroPanel(self.feature_tabs, self.hero_enabled, self.switch_hero, self.refresh_heroes, self.refresh_attributes)
         self.hero_panel.tree.configure(height=4)
         self.feature_tabs.add(self.hero_panel, text='英雄属性与恢复')
+        self.battle_mode_panel = BattleModePanel(self.feature_tabs, self.switch_city_repair, self.check_city_repair)
+        self.feature_tabs.add(self.battle_mode_panel, text='战斗模式')
         self.monster_panel = MonsterPanel(self.feature_tabs, self.hunt_enabled, self.switch_hunt, self.check_hunt)
         self.feature_tabs.add(self.monster_panel, text='自动打野')
         self.league_panel = LeaguePanel(self.feature_tabs, self.league_enabled, self.switch_league, self.check_league)
@@ -266,6 +269,7 @@ class App:
         self.guild_web_relay.stop()
         self.guild_invite.cancel_pending()
         self.guild_invite_panel.clear()
+        self.battle_mode_panel.reset()
         for variable in (self.enabled, self.hero_enabled, self.collect_enabled, self.hunt_enabled,
                          self.league_enabled, self.beacon_enabled, self.training_speed, self.trial_enabled,self.report_enabled):
             variable.set(False)
@@ -373,6 +377,7 @@ class App:
         self.battle_chat_panel.update_controls(not self.login_busy and not self.closing)
         self.guild_invite_panel.update_controls(not self.login_busy and not self.closing)
         self.beacon_panel.update_controls(world_ready)
+        self.battle_mode_panel.update_controls(world_ready)
         self.trial_panel.update_controls(self.ready)
         self.report_panel.update_controls(world_ready)
         self.gem_swap_panel.update_controls(True)
@@ -383,6 +388,28 @@ class App:
         self.login_button.state(['disabled'] if self.login_busy else ['!disabled'])
         if self.accounts_dialog is not None and self.accounts_dialog.winfo_exists():
             self.accounts_dialog.update_controls()
+
+    def switch_city_repair(self):
+        """Authorize repair and one native diamond acceleration only while both controls are on."""
+        panel = self.battle_mode_panel
+        enabled = panel.mode.get() and panel.repair.get()
+        if self.worker is None or not self.ready or self.trial_exclusive or self.closing:
+            panel.reset()
+            return
+        try:
+            self.worker.city_repair.switch(enabled)
+        except Exception as error:
+            panel.mode.set(False)
+            panel.status.set('自动修城未开启：' + str(error).splitlines()[0][:160])
+
+    def check_city_repair(self):
+        """Request one city check for testing or status; it uses the existing switch authorization."""
+        if self.worker is None or not self.ready or self.trial_exclusive or self.closing:
+            return
+        try:
+            self.worker.city_repair.check()
+        except Exception as error:
+            self.battle_mode_panel.status.set('城防检查未提交：' + str(error).splitlines()[0][:160])
 
     def send_battle_chat(self,message):
         """Delegate only an explicit composer click; battle chat does not depend on a loaded world map."""
@@ -654,7 +681,7 @@ class App:
             self.gem_swap_panel.status.set('英雄名未解析：' + str(error).splitlines()[0][:200])
 
     def poll(self):
-        """Render confirmed switches and accept only the authorized, scoped scheduled-hunting start requests."""
+        """Render scoped worker events, including server-confirmed city progress and spending results."""
         try:
             while True:
                 event = self.events.get_nowait()
@@ -716,6 +743,12 @@ class App:
                     self.accounts_dialog.refresh(event['profiles'])
                 if 'ready' in event:
                     self.ready = event['ready']
+                if event.get('city_repair_stopped'):
+                    self.battle_mode_panel.mode.set(False)
+                if 'city_repair_snapshot' in event:
+                    self.battle_mode_panel.apply_snapshot(event['city_repair_snapshot'])
+                if 'city_repair_status' in event:
+                    self.battle_mode_panel.status.set(event['city_repair_status'].splitlines()[0][:240])
                 if 'player_busy' in event:
                     self.player_panel.set_busy(event['player_busy'])
                     self.league_members_panel.set_busy(event['player_busy'])
@@ -868,6 +901,7 @@ class App:
         self.beacon_enabled.set(False)
         self.trial_enabled.set(False)
         self.report_enabled.set(False)
+        self.battle_mode_panel.reset()
         self.gem_swap_enabled.set(False)
         self.gem_swap.close()
         if self.worker is not None:

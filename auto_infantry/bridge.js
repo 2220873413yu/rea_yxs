@@ -31,6 +31,8 @@ let trialEnabled = false;
 let trialEpoch = 0;
 let reportEnabled = false;
 let reportEpoch = 0;
+let cityRepairEnabled = false;
+let cityRepairEpoch = 0;
 let sessionBound = false;
 
 /** Copy one Lua result without retaining pointers into the game's Lua heap. */
@@ -46,6 +48,11 @@ function readString(state, index) {
 
 /** Execute one queued operation on the existing Lua update thread and restore its stack. */
 function execute(state, task) {
+    if (task.spending === 'city_repair' && (!cityRepairEnabled || task.cityRepairEpoch !== cityRepairEpoch)) {
+        clearTimeout(task.timer);
+        task.reject(new Error('City repair switch changed'));
+        return;
+    }
     if ((task.spending === 'report' && (!reportEnabled || task.reportEpoch !== reportEpoch)) ||
         (task.spending === 'trial' && (!trialEnabled || task.trialEpoch !== trialEpoch)) ||
         (task.spending === 'beacon' && (!beaconEnabled || task.beaconEpoch !== beaconEpoch)) ||
@@ -108,7 +115,7 @@ rpc.exports = {
         spending = spending == null ? false : spending;
         unit = unit == null ? 411 : unit;
         if (typeof source !== 'string' || source.length > 32000) throw new Error('Invalid Lua source');
-        if (![false, true, 'train_speed', 'hero', 'collect', 'hunt', 'league', 'beacon', 'trial', 'report'].includes(spending)) throw new Error('Invalid spending category');
+        if (![false, true, 'train_speed', 'hero', 'collect', 'hunt', 'league', 'beacon', 'trial', 'report', 'city_repair'].includes(spending)) throw new Error('Invalid spending category');
         if ((spending === true || spending === 'train_speed') && ![411, 412, 413, 803].includes(unit)) throw new Error('Unsupported troop identifier');
         if ((spending === 'hero' || spending === 'collect' || spending === 'hunt' || spending === 'league' || spending === 'beacon') && (!Number.isInteger(unit) || unit <= 0 || unit > 10000000)) throw new Error('Unsupported hero');
         if (pending.length >= 8) throw new Error('Lua queue is full');
@@ -121,6 +128,7 @@ rpc.exports = {
                 beaconEpoch: expectedHeroEpoch === null ? beaconEpoch : expectedHeroEpoch,
                 trialEpoch: expectedHeroEpoch === null ? trialEpoch : expectedHeroEpoch,
                 reportEpoch: expectedHeroEpoch === null ? reportEpoch : expectedHeroEpoch,
+                cityRepairEpoch: expectedHeroEpoch === null ? cityRepairEpoch : expectedHeroEpoch,
                 resolve, reject, timer: null};
             task.timer = setTimeout(() => {
                 const index = pending.indexOf(task);
@@ -246,6 +254,19 @@ rpc.exports = {
         }
         return reportEpoch;
     },
+    /** Revoke queued resource and diamond spending when either battle-mode switch is turned off. */
+    setcityrepairenabled(value) {
+        cityRepairEnabled = value === true;
+        cityRepairEpoch++;
+        for (let i = pending.length - 1; i >= 0; i--) {
+            if (pending[i].spending === 'city_repair') {
+                const task = pending.splice(i, 1)[0];
+                clearTimeout(task.timer);
+                task.reject(new Error('City repair switch changed'));
+            }
+        }
+        return cityRepairEpoch;
+    },
     /** Disable the hook and reject queued commands before caller detach. */
     close() {
         enabled = false;
@@ -258,6 +279,8 @@ rpc.exports = {
         beaconEnabled = false;
         trialEnabled = false;
         reportEnabled = false;
+        cityRepairEnabled = false;
+        cityRepairEpoch++;
         reportEpoch++;
         trialEpoch++;
         beaconEpoch++;

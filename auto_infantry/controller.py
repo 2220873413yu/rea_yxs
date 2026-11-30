@@ -3,6 +3,7 @@ import json
 import math
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from game_log import TrainingRejected
 from monster_service import MonsterService
 from league_service import LeagueService
 from beacon_service import BeaconService
+from city_repair_service import CityRepairService
 from trial_service import TrialService
 from report_service import ReportService
 from map_index_service import MapIndexService
@@ -130,6 +132,7 @@ class Worker(threading.Thread):
         self.beacon = BeaconService(self)
         self.trial = TrialService(self)
         self.report = ReportService(self)
+        self.city_repair = CityRepairService(self) if INSTANCE_DIRECTORY is None else None
         self.recovery_authorized = ()
         self.hero_view_due = 0
         self.collection_queue_signature = None
@@ -262,6 +265,9 @@ class Worker(threading.Thread):
     def stop(self):
         """Revoke all feature action gates before detaching the owned connection."""
         self.closing.set()
+        if self.city_repair is not None:
+            with suppress(Exception):
+                self.city_repair.switch(False)
         self.report.switch(False)
         self.trial.switch(False)
         self.hunt.switch(False)
@@ -279,6 +285,9 @@ class Worker(threading.Thread):
                     raise RuntimeError('请先连接西游幻境地图')
                 if self.trial.uncertain or self.trial.holding:
                     raise RuntimeError('请先核对当前试炼并返回地图，等待重新读取后再开启')
+                if self.city_repair is not None:
+                    self.city_repair.switch(False)
+                    self.publish(city_repair_stopped=True)
                 self.report.switch(False)
                 self.hunt.switch(False)
                 self.league.switch(False)
@@ -479,7 +488,7 @@ class Worker(threading.Thread):
                              action='collection_reconnect_blocked')
 
     def run(self):
-        """Serialize hunting, troop runs, collection and shared recovery over one owned game connection."""
+        """Serialize world features and main-city writes over one owned game connection."""
         connection = Connection()
         run = None
         run_epoch = None
@@ -521,6 +530,7 @@ class Worker(threading.Thread):
                         run_epoch = None
                         self.closing.wait(.1)
                         continue
+                    self.city_repair.tick(connection)
                     self.player_tick(connection)
                     self.map_index.tick(connection)
                     self.league_export.tick(connection)
@@ -659,6 +669,9 @@ class Worker(threading.Thread):
                     pending_recovery = recovery_plan(self, connection, error)
                     connection.preserve_reconnect = pending_recovery is not None
             was_enabled = self.enabled
+            if self.city_repair is not None:
+                with suppress(Exception):
+                    self.city_repair.switch(False)
             try:
                 self.report.switch(False)
                 self.trial.switch(False)
@@ -673,6 +686,7 @@ class Worker(threading.Thread):
             if not self.closing.is_set():
                 self.publish(enabled=False, hero_enabled=False, collect_enabled=False, hunt_enabled=False, league_enabled=False,
                              beacon_enabled=False, trial_enabled=False, report_enabled=False, report_next_ms=None, ready=False, error=str(error),
+                             city_repair_stopped=True,
                              action='helper_reconnect_failed' if self.reconnect_plan is not None else 'helper_connection_stopped',
                              hero_status='连接已停止，自动恢复关闭',
                              status=('已停止：' if was_enabled else '连接已停止：') + str(error))
