@@ -28,6 +28,10 @@ def owned_soldiers(state):
     return state['count'] + state.get('deployed', 0)
 
 
+class TrainingBudgetExhausted(RuntimeError):
+    """The current run has no training attempts left, independent of connection health."""
+
+
 class RunBudget:
     """Limit one enabled run using its initial real capacity gap, even if troops keep dying."""
 
@@ -38,7 +42,7 @@ class RunBudget:
         self.speeds = gap * (math.ceil(state['duration_ms'] / 300000) + 1)
 
     def choose(self, state, use_training_speed=False):
-        """Fill normal slots without items, or explicitly accelerate within the initial capacity budget."""
+        """Choose within the initial capacity budget and signal when this training run must stop."""
         if state['limit'] != self.limit:
             raise RuntimeError('兵种上限发生变化，已停止')
         if owned_soldiers(state) >= state['limit']:
@@ -51,7 +55,7 @@ class RunBudget:
                 return 'train'
             if state['pending'] > 0:
                 return 'wait' if state['remaining_ms'] > 0 else 'refresh'
-            raise RuntimeError('本轮训练次数已达上限，可能持续损兵；已停止')
+            raise TrainingBudgetExhausted('本轮训练次数已达上限，可能持续损兵；自动造兵已关闭')
         if state['items'] <= 0:
             raise RuntimeError('紫色五分钟训练加速已用完')
         if state['pending'] > 0:
@@ -61,7 +65,7 @@ class RunBudget:
                 raise RuntimeError('本轮加速次数已达上限，已停止')
             return 'speed'
         if self.trains <= 0:
-            raise RuntimeError('本轮训练次数已达上限，可能持续损兵；已停止')
+            raise TrainingBudgetExhausted('本轮训练次数已达上限，可能持续损兵；自动造兵已关闭')
         return 'train'
 
     def consume(self, action):
@@ -590,7 +594,14 @@ class Worker(threading.Thread):
                                  status='兵营正在升级或升级状态未确认，自动造兵已关闭；升级完成后请重新开启')
                     continue
                 budget = run.budgets[unit]
-                action = budget.choose(state, use_training_speed)
+                try:
+                    action = budget.choose(state, use_training_speed)
+                except TrainingBudgetExhausted as error:
+                    with self.guard:
+                        if self.enabled and self.epoch == run_epoch and not self.closing.is_set():
+                            self.switch(False)
+                            self.publish(enabled=False, state=state, status=str(error))
+                    continue
                 if action == 'complete':
                     run.completed.add(unit)
                     self.publish(unit_done=unit, state=state, status=f'{UNIT_NAMES[unit]}已满，正在检查其他所选兵种')
