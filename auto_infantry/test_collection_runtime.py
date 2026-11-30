@@ -310,7 +310,7 @@ class CollectionLuaTests(unittest.TestCase):
         self.assertEqual(len(self.lua.globals().Game.sends), 0)
 
     def test_schedule_exports_raw_server_deadlines_without_resource_speed_math(self):
-        """Use the same raw field11 as native countdowns, regardless of a resource's level bonus."""
+        """Use native deadlines for up to 15 seconds without extending the hero freshness guard."""
         self.prepare()
         self.lua.execute('local main=CSLTypes.ModelManager.sharedInstance():getModel(CSLTypes.SLGMainModel);'
                          'main._myActionState={[1]=0,[2]=list({{[1]=123,[4]=6,[5]=1,[6]=2792,[11]=1234567,[15]={[1]=303}},'
@@ -321,6 +321,12 @@ class CollectionLuaTests(unittest.TestCase):
         self.assertEqual([(row['aim'],row['target_id']) for row in state['stages']],[(1,2792),(1,2793)])
         self.assertEqual(len(self.lua.globals().Game.trips), 0)
         self.lua.execute('Game.time=Game.time+3001')
+        hero = json.loads(self.lua.execute('return REA_AUTO_INFANTRY.hero_status(303)'))
+        self.assertFalse(hero['fresh'])
+        self.lua.execute('Game.time=Game.time+11999')
+        ok, _ = self.lua.execute('return pcall(REA_AUTO_INFANTRY.collect_schedule)')
+        self.assertTrue(ok)
+        self.lua.execute('Game.time=Game.time+1')
         ok, _ = self.lua.execute('return pcall(REA_AUTO_INFANTRY.collect_schedule)')
         self.assertFalse(ok)
 

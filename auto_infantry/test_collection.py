@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from collection import CollectionOptions, CollectionReplan, candidate_targets, best_collector, quantity_allowed, collection_slot_available, active_resource_targets
+from collection import CollectionBalanceUnavailable, CollectionOptions, CollectionReplan, candidate_targets, best_collector, quantity_allowed, collection_slot_available, active_resource_targets
 from controller import Worker
 from test_hero_recovery import hero_state, hero_roster
 from game_log import GameResponseLog
@@ -496,6 +496,26 @@ class ResourceListServiceTests(unittest.TestCase):
     """Run list decisions through the existing serialized service and shared recovery gate."""
 
     setUp = SharedRecoveryTests.setUp
+
+    def test_unconfirmed_balance_keeps_collection_on_until_a_new_push(self):
+        """An unconfirmed final read must not send a departure or start periodic server checks."""
+        self.game = ListCollectionGame()
+        self.worker.connection = self.game
+        self.game.states[303]['remaining_ms'] = 0
+        balance = self.game.collection_balance
+        self.game.collection_balance = Mock(side_effect=CollectionBalanceUnavailable('final_snapshot', 'army_unconfirmed'))
+        self.start_list()
+        self.assertTrue(self.worker.collection.enabled)
+        self.assertEqual(self.game.target_departures, [])
+        for now in (102, 110, 120):
+            self.clock.return_value = now
+            self.worker.collection.tick(self.game)
+        self.game.collection_balance.assert_called_once()
+        self.game.collection_balance.side_effect = balance
+        self.game.push_seq += 1
+        self.clock.return_value = 121
+        self.worker.collection.tick(self.game)
+        self.assertEqual(self.game.target_departures, [2])
 
     def test_usable_cached_point_departs_without_loading_missing_regions(self):
         """A known eligible point is sent before spending any request on an unrelated missing coordinate."""

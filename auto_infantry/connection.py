@@ -19,7 +19,7 @@ from account_lock import acquire_role, ensure_account_available, release_role
 from account_store import profile_key
 from player_profile_cache import PlayerProfileCache
 from fast_recovery import FastRecovery
-from collection import CollectionReplan
+from collection import CollectionBalanceUnavailable, CollectionReplan
 from monster import HuntReplan
 from region_conflict import RegionConflict,RegionRestoreConflict
 from hunt_reconnect import SessionUnsent, SessionAccepted, connection_lost, fence_rejected
@@ -28,6 +28,10 @@ from instance_config import DEVICE, SECONDARY
 
 ROOT = Path(__file__).resolve().parent
 SUPPORTED_GAME_BUILDS = {'431000017': '4.31.0', '501000073': '5.1.0'}
+BALANCE_STATE_ERRORS = {
+    'Fresh army state is required for resource balancing': 'stale_snapshot',
+    'Army state is unconfirmed for resource balancing': 'army_unconfirmed',
+}
 
 
 class GameVersionError(RuntimeError):
@@ -398,23 +402,35 @@ class Connection:
                 'collect_push_status', 'collect_schedule', 'collect_region_plan', 'collect_region_read',
                 'collect_balance_state'} else result
 
+    def _read_collection_balance(self, cancelled, stage):
+        """Refresh once for a missing or stale snapshot and label an unresolved read by stage."""
+        roster = None
+        for attempt in (1, 2):
+            if cancelled():
+                raise InterruptedError('采集已关闭，停止分配')
+            try:
+                return self.collection_call('collect_balance_state'), roster
+            except Exception as error:
+                reason = next((kind for message, kind in BALANCE_STATE_ERRORS.items()
+                               if message in str(error)), None)
+                if reason is None or connection_lost(error):
+                    raise
+                if attempt == 2:
+                    raise CollectionBalanceUnavailable(stage, reason) from error
+            if cancelled():
+                raise InterruptedError('采集已关闭，停止分配')
+            try:
+                roster = self.refresh_heroes()
+            except (TimeoutError, subprocess.TimeoutExpired) as error:
+                raise CollectionBalanceUnavailable(stage, reason) from error
+
     def collection_balance(self, cancelled):
         """Estimate existing ordinary trips once per decision, then reconcile stock and armies after the reads.
 
         The existing resource query supplies each resident's server maximum or a marching hero's
         target-specific load. All spending gates stay unchanged; this method owns no timer.
         """
-        if cancelled():
-            raise InterruptedError('采集已关闭，停止收益查询')
-        roster = None
-        try:
-            snapshot = self.collection_call('collect_balance_state')
-        except Exception as error:
-            if 'Fresh army state is required for resource balancing' not in str(error) or cancelled():
-                raise
-            # Slow region/barrack reads can expire the pre-planning snapshot; refresh this read once only.
-            roster = self.refresh_heroes()
-            snapshot = self.collection_call('collect_balance_state')
+        snapshot, roster = self._read_collection_balance(cancelled, 'initial_snapshot')
         metrics = {}
         queried = False
         for army in snapshot['armies']:
@@ -431,9 +447,12 @@ class Connection:
         if cancelled():
             raise InterruptedError('采集已关闭，停止分配')
         if queried:
-            roster = self.refresh_heroes()
-        snapshot = self.collection_call('collect_balance_state')
-        return {'balance': resource_balance(snapshot, metrics), 'roster': roster}
+            try:
+                roster = self.refresh_heroes()
+            except (TimeoutError, subprocess.TimeoutExpired) as error:
+                raise CollectionBalanceUnavailable('final_snapshot', 'army_unconfirmed') from error
+        snapshot, refreshed = self._read_collection_balance(cancelled, 'final_snapshot')
+        return {'balance': resource_balance(snapshot, metrics), 'roster': refreshed if refreshed is not None else roster}
 
     def collection_push_sequence(self):
         """Read the passive own-army notification marker locally; this sends no game-server request."""
