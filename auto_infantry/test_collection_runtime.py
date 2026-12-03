@@ -327,8 +327,15 @@ class CollectionLuaTests(unittest.TestCase):
         ok, _ = self.lua.execute('return pcall(REA_AUTO_INFANTRY.collect_schedule)')
         self.assertTrue(ok)
         self.lua.execute('Game.time=Game.time+1')
-        ok, _ = self.lua.execute('return pcall(REA_AUTO_INFANTRY.collect_schedule)')
+        ok, error = self.lua.execute('return pcall(REA_AUTO_INFANTRY.collect_schedule)')
         self.assertFalse(ok)
+        self.assertIn('[fresh=false army_known=true]', error)
+        self.lua.execute('Game.time=Game.time-1; '
+                         'local main=CSLTypes.ModelManager.sharedInstance():getModel(CSLTypes.SLGMainModel); '
+                         'main._myActionState[3]=nil')
+        ok, error = self.lua.execute('return pcall(REA_AUTO_INFANTRY.collect_schedule)')
+        self.assertFalse(ok)
+        self.assertIn('[fresh=true army_known=false]', error)
 
     def test_bad_notification_cannot_escape_into_game_or_allow_a_departure(self):
         """Malformed native notifications are quarantined and make later collection fail closed."""

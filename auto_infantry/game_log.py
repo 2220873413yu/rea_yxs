@@ -49,6 +49,46 @@ class HuntRejected(RuntimeError):
         super().__init__(f'服务器拒绝打野：{ret}')
 
 
+class HuntQueryRejected(RuntimeError):
+    """An attributed failure of a read-only hunt query, before any departure."""
+
+    def __init__(self, target_id, query, ret):
+        """Keep the target, query stage and original server code for one candidate skip."""
+        self.target_id, self.query, self.ret = target_id, query, ret
+        label = '野怪详情' if query == 'detail' else '可用英雄'
+        super().__init__(f'{label}查询失败（{ret}）')
+
+
+class HuntQueryReplies:
+    """Match only detail and aim-3 hero replies observed after one exact wire request."""
+
+    def __init__(self, target_id):
+        """Start with no eligible requests; callers discard old log records before sending."""
+        self.target_id = target_id
+        self.sent = {}
+        self.rejected = set()
+
+    def check(self, records):
+        """Collect -1 replies and reject ambiguous same-target requests within this capture."""
+        for record in records:
+            match = re.match(r'^([sr])_(11007|11012)_', record['tag'])
+            if not match:
+                continue
+            direction, code = match.groups()
+            aim_required = code == '11012'
+            fields = tags(JceReader(record['body']).fields())
+            target_tag = 0 if direction == 's' else 1
+            if fields.get(target_tag) != self.target_id or (aim_required and fields.get(target_tag + 1) != 3):
+                continue
+            if direction == 's':
+                self.sent[code] = self.sent.get(code, 0) + 1
+            elif self.sent.get(code) == 1 and fields.get(0) == -1:
+                self.rejected.add(code)
+        for code, query in (('11007', 'detail'), ('11012', 'heroes')):
+            if code in self.rejected and self.sent.get(code) == 1:
+                raise HuntQueryRejected(self.target_id, query, -1)
+
+
 class BeaconRejected(RuntimeError):
     """Carry a rejection only after matching the exact beacon request; timeout and foreign traffic cannot create it."""
 

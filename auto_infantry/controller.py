@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from connection import Connection, BarrackUnavailable
+from connection import Connection, BarrackUnavailable, read_collection_schedule
 from units import UNIT_NAMES, checked_units
 from hero_recovery import choose_recovery, verify_recovery
 from hero_preferences import checked_heroes
@@ -20,7 +20,7 @@ from report_service import ReportService
 from map_index_service import MapIndexService
 from league_export import LeagueExportService
 from hunt_reconnect import connection_lost, recovery_plan
-from instance_config import INSTANCE_DIRECTORY, role_preferences
+from instance_config import INSTANCE_DIRECTORY, assistant_log_path, role_preferences
 
 
 def owned_soldiers(state):
@@ -125,7 +125,7 @@ class Worker(threading.Thread):
         self.step_delay = 0.3
         self.connection = None
         self.allow_scheduled_hunt = True
-        self.log_path = Path(__file__).with_name('actions.jsonl')
+        self.log_path = assistant_log_path('actions.jsonl')
         self.resource_path = None
         self.collection_review_pending = False
         self.collection = CollectionService(self)
@@ -466,7 +466,7 @@ class Worker(threading.Thread):
                 queue = connection.collection_call('collect_status')
                 if not queue.get('queue_known'):
                     raise RuntimeError('采集队伍额度未确认')
-                connection.collection_call('collect_schedule')
+                read_collection_schedule(connection, 'reconnect')
                 with self.guard:
                     if self.closing.is_set():
                         raise InterruptedError('重连恢复已取消')
@@ -485,6 +485,7 @@ class Worker(threading.Thread):
     def run(self):
         """Serialize hunting, troop runs, collection and shared recovery over one owned game connection."""
         connection = Connection()
+        connection.on_collection_schedule_failure = self.publish
         run = None
         run_epoch = None
         pending_recovery = None
@@ -499,7 +500,6 @@ class Worker(threading.Thread):
                 zone, map_id = connection.current_map_scope()
                 paths = role_preferences(INSTANCE_DIRECTORY, connection.role_id, zone, map_id)
                 self.resource_path = paths['resources']
-                self.log_path = paths['heroes'].parent / 'actions.jsonl'
                 self.resource_path.parent.mkdir(parents=True, exist_ok=True)
                 self.publish(instance_scope=dict(role=connection.role_id, zone=zone, map_id=map_id))
             else:

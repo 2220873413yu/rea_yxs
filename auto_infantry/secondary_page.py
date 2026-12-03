@@ -17,7 +17,7 @@ from collection_panel import CollectionPanel
 from collection_teams_panel import CollectionTeamsPanel
 from controller import owned_soldiers
 from hero_panel import HeroPanel
-from instance_config import PRIMARY_DEVICE, instance_directory, role_preferences
+from instance_config import PRIMARY_DEVICE, assistant_log_path, instance_directory, role_preferences
 from league_panel import LeaguePanel
 from login_session import account_label
 from monster_panel import MonsterPanel
@@ -56,7 +56,7 @@ class InstanceProcess:
             directory.mkdir(parents=True, exist_ok=True)
             env = dict(os.environ, REA_HELPER_DEVICE=self.device, REA_HELPER_DEVICE_ID=identity)
             executable = Path(sys.executable).with_name('python.exe') if Path(sys.executable).name.lower() == 'pythonw.exe' else sys.executable
-            with (directory / 'worker-errors.log').open('a', encoding='utf-8') as diagnostics:
+            with assistant_log_path('worker-errors.log', self.device).open('a', encoding='utf-8') as diagnostics:
                 with self.guard:
                     if self.closing.is_set():
                         return

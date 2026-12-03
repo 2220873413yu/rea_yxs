@@ -69,7 +69,7 @@ class LoginSession:
             self.job.start()
 
     def _replace(self, mode, epoch, cancel, previous, old_job, selection=None):
-        """Join old owners and route every UI login through the guarded one-attempt account service."""
+        """Join old owners, publish local secondary profiles, and route login through the guarded service."""
         sink = SessionEvents(self.events, epoch)
         connection = None
         try:
@@ -115,7 +115,10 @@ class LoginSession:
                 sink.put({'status': 'Frida 已下载，正在部署并重新连接…'})
                 mode = 'connect'
             if mode != 'hunt_reconnect':
-                if (INSTANCE_DIRECTORY is not None and mode != 'account_qr'
+                if INSTANCE_DIRECTORY is not None:
+                    # The secondary account list is local and remains available when the game is offline.
+                    sink.put({'profiles': self.store.list()})
+                if (INSTANCE_DIRECTORY is not None and mode not in {'account_qr', 'account_switch'}
                         and not adb('shell', 'pidof', 'com.qqgame.mic', check=False).stdout.strip()):
                     raise RuntimeError('请先打开游戏并停在登录页，再导出可移植凭据' if mode == 'account_export_portable'
                                        else '请在第二台雷电打开游戏并登录，再点「重新读取」')
@@ -123,7 +126,7 @@ class LoginSession:
                 if INSTANCE_DIRECTORY is None:
                     legacy = Path(__file__).resolve().parents[1] / 'analysis/evidence'
                     self.store.import_legacy([legacy / 'ios-wechat-ticket-test.dpapi', legacy / 'android-qq-ticket-test.dpapi'])
-                sink.put({'profiles': self.store.list()})
+                    sink.put({'profiles': self.store.list()})
             if mode == 'account_export_portable':
                 # Decoding needs only the running client's SDK cipher: no login, restart or account change.
                 from account_portable import export_portable

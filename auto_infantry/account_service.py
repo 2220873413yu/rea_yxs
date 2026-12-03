@@ -1,6 +1,7 @@
 """Capture one verified role or restore one encrypted SDK profile through the tested restart workflow."""
 import base64
 from contextlib import contextmanager
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -15,9 +16,28 @@ from account_transport import AccountTransport, SDK_PREF, cancelled
 from account_portable import needs_rekey, rekey_profile
 from account_rekey import transform_sdk
 from account_lock import account_operation, acquire_role, release_role
+from instance_config import assistant_log_path
 
 SOURCE = (Path(__file__).with_name('account_auth_guard.lua').read_text(encoding='utf-8') + '\n' +
           Path(__file__).with_name('account_runtime.lua').read_text(encoding='utf-8'))
+RESTORE_CHECK_LOG = assistant_log_path('account-restore-checks.log')
+RESTORE_CHECK_SECONDS = 30
+RESTORE_CHECK_INTERVAL = 3
+
+
+def log_restore_checks(*, identity_ok: bool, platform_ok: bool, sdk_ticket_present: bool):
+    """Append only check outcomes and local time; log failures must not affect account switching."""
+    try:
+        RESTORE_CHECK_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with RESTORE_CHECK_LOG.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps({
+                'time': datetime.now().astimezone().isoformat(timespec='seconds'),
+                'identity_ok': identity_ok,
+                'platform_ok': platform_ok,
+                'sdk_ticket_present': sdk_ticket_present,
+            }) + '\n')
+    except OSError:
+        pass
 
 
 class AccountService:
@@ -29,16 +49,20 @@ class AccountService:
         self.paused_auto = None
 
     @staticmethod
-    def call(connection, operation, mobile=0, open_platform=0, resume_auto=0):
-        """Submit only fixed operations and integer platform enums; no UI-supplied Lua or token interpolation."""
-        if operation not in {'ready', 'pause', 'identity', 'watch', 'restore', 'qr', 'cancel_auth', 'resume', 'auth_cleanup'}:
+    def call(connection, operation, mobile=0, open_platform=0, resume_auto=0, *, expected_openid=''):
+        """Submit fixed operations and encode the expected identity for comparison inside the client."""
+        if operation not in {'ready', 'pause', 'identity', 'watch', 'restore_checks', 'restore', 'qr',
+                             'cancel_auth', 'resume', 'auth_cleanup'}:
             raise AccountError('未知账号操作')
         if any(type(v) is not int or v not in (0, 1) for v in (mobile, open_platform, resume_auto)):
             raise AccountError('登录平台参数无效')
         source = f'local operation={json.dumps(operation)};local mobile={mobile};local open_platform={open_platform};local resume_auto={resume_auto}\n' + SOURCE
+        if operation == 'restore_checks':
+            encoded_identity = expected_openid.encode('utf-8').hex()
+            source = f'local expected_openid_hex="{encoded_identity}"\n' + source
         with connection.lock:
             value = connection.script.exports_sync.query(source)
-        return json.loads(value) if operation in {'identity', 'watch'} else value
+        return json.loads(value) if operation in {'identity', 'watch', 'restore_checks'} else value
 
     @contextmanager
     def connection(self, cancel):
@@ -218,7 +242,7 @@ class AccountService:
         return profile
 
     def _login(self, cancel, publish, profile_id, qr_context):
-        """Restart with exclusive ownership; reuse a persisted pause without depending on a broken old Lua realm."""
+        """Open a stopped game before connecting to pause auto-login; reuse a pause already saved on disk."""
         profile = self.store.load(profile_id) if profile_id else None
         if profile is not None and profile.get('ticket_status') == '需要重新扫码':
             raise TicketExpired('此账号票据已标记失效，请选择对应平台重新扫码；未重启或重复登录')
@@ -231,16 +255,18 @@ class AccountService:
             mobile, open_platform = qr_context
         publish(status='正在准备重启客户端，自动功能全部关闭…')
         cancelled(cancel)
-        if self.transport.startup_auto_paused() is True:
+        starting = not self.transport.pid()
+        if starting:
+            cancelled(cancel)
+            publish(status='游戏未运行，正在启动客户端，尚未发起认证…')
+            self.transport.launch()
+            publish(status='正在等待客户端加载，再准备切换账号…' if profile is not None
+                           else '正在等待客户端加载，再准备扫码登录…')
+        if not starting and self.transport.startup_auto_paused() is True:
             previous_auto=1
             publish(status='已确认启动自动登录处于关闭状态，直接重启客户端；尚未发起认证…')
         else:
-            if profile is None and not self.transport.pid():
-                cancelled(cancel)
-                publish(status='游戏未运行，正在启动客户端，尚未请求二维码…')
-                self.transport.launch()
-                publish(status='正在等待客户端加载，再准备扫码登录…')
-            else:
+            if not starting:
                 publish(status='正在连接旧客户端以暂停启动自动登录，尚未重启或发起认证…')
             with self.connection(cancel) as connection:
                 previous_auto = int(self.call(connection, 'pause'))
@@ -269,13 +295,30 @@ class AccountService:
                     pass
             raise
 
+    def _wait_for_restored_sdk(self, connection, cancel, publish, profile, open_platform):
+        """Poll local readiness before authentication; a timeout does not invalidate the saved ticket."""
+        deadline = time.monotonic() + RESTORE_CHECK_SECONDS
+        waiting = False
+        while True:
+            cancelled(cancel)
+            checks = self.call(connection, 'restore_checks', open_platform=open_platform,
+                               expected_openid=profile['openid'])
+            log_restore_checks(**checks)
+            if all(checks.values()):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AccountError('SDK 未能加载已恢复的账号，尚未发起登录；本机保存状态未变更')
+            if not waiting:
+                publish(status='正在等待 SDK 加载已恢复的账号，尚未发起认证…')
+                waiting = True
+            cancel.wait(min(RESTORE_CHECK_INTERVAL, remaining))
+
     def _finish_login(self, connection, cancel, publish, profile, mobile, open_platform, original_auto):
-        """Complete one requested authentication and update ciphertext only after server identity confirmation."""
+        """Wait for local SDK readiness and authenticate once after the restored identity matches."""
         self._agreement(connection, cancel, publish)
         if profile is not None:
-            identity = self.identity(connection)
-            if identity['openid'] != profile['openid'] or identity['sdk_platform'] != (1 if open_platform == 0 else 2) or not identity['token']:
-                raise TicketExpired('保存的SDK票据无法恢复，请重新扫码登录')
+            self._wait_for_restored_sdk(connection, cancel, publish, profile, open_platform)
         cancelled(cancel)
         accepted = self.call(connection, 'restore' if profile else 'qr', mobile, open_platform, original_auto)
         if profile is not None and accepted != 'true':

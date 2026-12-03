@@ -39,10 +39,13 @@ function api.collect_push_status()
  return string.format('{"seq":%d}',pushSeq)
 end
 
--- Read server stage deadlines with a 15-second snapshot window; departure and recovery use their own freshness checks.
+-- Read server stage deadlines with a 15-second window and report both flags from the same failed snapshot.
 function api.collect_schedule()
  local world=api.read_hero_state(nil,15000)
- assert(world.fresh and world.army_known,'Fresh army state is required for collection scheduling')
+ if not (world.fresh and world.army_known) then
+  error(string.format('Fresh army state is required for collection scheduling [fresh=%s army_known=%s]',
+   tostring(world.fresh),tostring(world.army_known)))
+ end
  local rows={}
  local armies=main._myActionState[2]
  for i=0,armies:get_Count()-1 do

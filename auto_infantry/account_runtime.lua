@@ -30,15 +30,23 @@ elseif operation=='resume' then
 end
 local a=CSLTypes.ApolloLoginController.getInstance()
 local sdk=a:getAccountInfo()
+local function hex(s) return tostring(s or ''):gsub('.',function(b)return string.format('%02x',string.byte(b))end) end
 if operation=='identity' then
  -- Only this operation returns secret material; no request parameters contain a credential value.
- local function hex(s) return tostring(s or ''):gsub('.',function(b)return string.format('%02x',string.byte(b))end) end
  local main=CSLTypes.ModelManager.sharedInstance():getModel(CSLTypes.MainModel)
  local uid=main.myUserId
  local matches=uid and sdk and uid[2]==sdk.open_id
  return string.format('{"sdk_platform":%d,"openid_hex":"%s","access_token_hex":"%s","zone":%d,"server_matches":%s,"auto_login":%d}',
   sdk and tonumber(sdk.platform) or -1,hex(sdk and sdk.open_id),hex(sdk and sdk:GetAccessToken()),
   CSLTypes.QQGameSystem.getSystemInstance():getCurZoneID(),tostring(not not matches),settings:getGlobalSettingInt('mNoAutoLogin',0))
+elseif operation=='restore_checks' then
+ -- Compare inside the SDK process and return only booleans to the diagnostic caller.
+ local expected_platform=open_platform==0 and 1 or 2
+ local identity_ok=sdk and sdk.open_id and hex(sdk.open_id)==expected_openid_hex
+ local platform_ok=sdk and tonumber(sdk.platform)==expected_platform
+ local ticket=sdk and sdk:GetAccessToken()
+ return string.format('{"identity_ok":%s,"platform_ok":%s,"sdk_ticket_present":%s}',
+  tostring(not not identity_ok),tostring(not not platform_ok),tostring(not not (ticket and ticket~='')))
 elseif operation=='watch' then
  local g=REA_ACCOUNT_LOGIN_GUARD and REA_ACCOUNT_LOGIN_GUARD.status() or {sent=false,ret=-999,error='',matched=false}
  return string.format('{"sdk_platform":%d,"sdk_flag":%d,"has_token":%s,"auth_sent":%s,"auth_ret":%d,"auth_error":"%s","identity_matched":%s}',sdk and tonumber(sdk.platform) or -1,

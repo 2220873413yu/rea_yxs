@@ -5,11 +5,11 @@ import time
 from datetime import datetime, timedelta
 from math import ceil
 import tkinter as tk
-from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 
 from controller import Worker, owned_soldiers
 from bootstrap import FRIDA_VERSION
+from instance_config import assistant_log_path
 from emulator_settings_dialog import EmulatorSettingsDialog
 from units import UNIT_NAMES
 from hero_panel import HeroPanel
@@ -899,5 +899,5 @@ if __name__ == '__main__':
         App().run()
     except Exception:
         import traceback
-        Path(__file__).with_name('startup-error.txt').write_text(traceback.format_exc(), encoding='utf-8')
+        assistant_log_path('startup-error.txt').write_text(traceback.format_exc(), encoding='utf-8')
         raise

@@ -24,6 +24,9 @@ dist/
 /auto_infantry/*.json
 /auto_infantry/*.jsonl
 /auto_infantry/startup-error.txt
+/actions.jsonl
+/actions-emulator-*.jsonl
+/startup-error.txt
 *.log
 *.dpapi
 *.yxsaccounts
