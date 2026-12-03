@@ -62,11 +62,22 @@ class CityRepairService:
                     and not self.blocked and not self.owner.closing.is_set())
 
     def start(self, connection, kind, epoch, generation):
-        """Record the attempt before entering native code so ambiguous dispatch stops the round."""
-        self.attempt = Attempt(kind, epoch, generation, time.monotonic() + 8)
+        """Recheck confirmed pre-send invalidations, while halting on any ambiguous dispatch."""
+        attempt = Attempt(kind, epoch, generation, time.monotonic() + 8)
+        self.attempt = attempt
         self.owner.publish(city_repair_status={'query': '正在检查主城城防…', 'repair': '正在提交普通修复…',
                                                'speed': '正在提交元宝加速…'}[kind])
-        if connection.city_repair_call(kind, generation).get('sent') is not True:
+        result = connection.city_repair_call(kind, generation)
+        if result.get('sent') is False and result.get('reason') == 'stale_defence' and kind != 'query':
+            self.attempt = None
+            with self.owner.guard:
+                if self.authorized(attempt):
+                    self.requested = True
+                    note = ('城防已变化，正在重新核对修城条件' if kind == 'repair' else
+                            '城防已变化，普通修复继续，正在核对当前状态')
+                    self.owner.publish(city_repair_status=note, action='city_repair_rechecking_unsent', operation=kind)
+            return
+        if result.get('sent') is not True:
             raise RuntimeError('未确认城防请求已发送')
         self.next_read = 0
 
@@ -141,7 +152,7 @@ class CityRepairService:
                 attempt = self.attempt
                 self.next_read = time.monotonic() + (.15 if attempt else 1)
                 if attempt is None:
-                    if not self.requested:
+                    if not self.requested or state.get('garrison_pending'):
                         return
                     self.requested = False
                     epoch, generation = self.epoch, self.generation if self.enabled and not self.blocked else None

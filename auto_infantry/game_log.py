@@ -305,32 +305,35 @@ class GameResponseLog:
             time.sleep(.1)
         raise TimeoutError('训练结果未确认，已停止且不会自动重发')
 
-    def wait_hunt(self, hero_id, target_id, timeout=6):
-        """Match one aim3 departure and its exact accepted army; keep identities and unrelated data out of logs."""
+    def wait_hunt(self, hero_id, target_id, timeout=6, expected_aim=3):
+        """Match one native ordinary hunt or city departure to the exact accepted army."""
+        if expected_aim not in (3, 6, 7):
+            raise ValueError('Invalid departure aim')
+        label = {3: '打野', 6: '讨伐', 7: '驻守'}[expected_aim]
         deadline, sent = time.monotonic() + timeout, False
         while time.monotonic() < deadline:
             for record in self.drain():
                 if record['tag'].startswith('s_11010_'):
                     data = tags(JceReader(record['body']).fields())
-                    if sent or tags(data[0])[0] != hero_id or data[1] != 3 or data[3] != target_id:
-                        raise RuntimeError('同时出现其他出征，打野结果无法归属，不重发')
+                    if sent or tags(data[0])[0] != hero_id or data[1] != expected_aim or data[3] != target_id:
+                        raise RuntimeError(f'同时出现其他出征，{label}结果无法归属，不重发')
                     sent = True
                 elif record['tag'].startswith('r_11010_'):
                     if not sent:
-                        raise RuntimeError('打野出征响应无法归属，不重发')
+                        raise RuntimeError(f'{label}出征响应无法归属，不重发')
                     data = tags(JceReader(record['body']).fields())
                     if data[0] != 0:
                         raise HuntRejected(data[0])
                     army = tags(tags(data[1])[0])
-                    if tags(army[15])[0] != hero_id or army[5] != 3 or army[6] != target_id:
-                        raise RuntimeError('打野响应的英雄或目标不符，不重发')
+                    if tags(army[15])[0] != hero_id or army[5] != expected_aim or army[6] != target_id:
+                        raise RuntimeError(f'{label}响应的英雄或目标不符，不重发')
                     return {'ret': 0, 'hero_id': hero_id, 'target_id': target_id, 'army_id': army[0]}
             time.sleep(.1)
-        raise TimeoutError('打野出征结果不明，已停止且不会自动重发')
+        raise TimeoutError(f'{label}出征结果不明，已停止且不会自动重发')
 
     def wait_hunt_skip(self, army_id, target_id, timeout=6, expected_aim=3):
-        """Match native11006 completion for the exact ordinary3 or beacon45 army and retain win flags."""
-        if expected_aim not in (3,45):
+        """Match native skip completion for a tracked army and retain its confirmed win flag."""
+        if expected_aim not in (3,6,45):
             raise ValueError('Invalid quick-combat aim')
         deadline, sent = time.monotonic() + timeout, False
         while time.monotonic() < deadline:
@@ -346,11 +349,14 @@ class GameResponseLog:
                     d = tags(JceReader(record['body']).fields())
                     if d[0] != 0:
                         raise HuntRejected(d[0])
-                    if d[1] != target_id or d[2] != army_id or d[3] != expected_aim or d.get(7) not in (1, True):
+                    # On player assaults use the native schema defaults for the optional booleans.
+                    default = True if expected_aim == 6 else None
+                    if d[1] != target_id or d[2] != army_id or d[3] != expected_aim or d.get(7, default) not in (1, True):
                         raise RuntimeError('跳过战斗结果未完成或与请求不符，不重发')
-                    if d.get(8) not in (0, 1):
+                    won = d.get(8, default)
+                    if won not in (0, 1):
                         raise RuntimeError('跳过战斗胜负标记缺失，不重发')
-                    return {'ret': 0, 'army_id': army_id, 'target_id': target_id, 'won': d.get(8) in (1, True)}
+                    return {'ret': 0, 'army_id': army_id, 'target_id': target_id, 'won': bool(won)}
             time.sleep(.1)
         raise TimeoutError('跳过战斗结果不明，已停止且不会自动重发')
 

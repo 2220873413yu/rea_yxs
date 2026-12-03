@@ -129,7 +129,9 @@ class App:
         self.hero_panel = HeroPanel(self.feature_tabs, self.hero_enabled, self.switch_hero, self.refresh_heroes, self.refresh_attributes)
         self.hero_panel.tree.configure(height=4)
         self.feature_tabs.add(self.hero_panel, text='英雄属性与恢复')
-        self.battle_mode_panel = BattleModePanel(self.feature_tabs, self.switch_city_repair, self.check_city_repair)
+        self.battle_mode_panel = BattleModePanel(self.feature_tabs, self.switch_battle_mode, self.switch_city_repair,
+                                                self.check_city_repair, self.switch_player_assault,
+                                                self.pick_player_assault, self.switch_city_garrison)
         self.feature_tabs.add(self.battle_mode_panel, text='战斗模式')
         self.monster_panel = MonsterPanel(self.feature_tabs, self.hunt_enabled, self.switch_hunt, self.check_hunt)
         self.feature_tabs.add(self.monster_panel, text='自动打野')
@@ -389,6 +391,29 @@ class App:
         if self.accounts_dialog is not None and self.accounts_dialog.winfo_exists():
             self.accounts_dialog.update_controls()
 
+    def switch_battle_mode(self):
+        """Revoke the individual battle actions when the master switch is turned off."""
+        self.switch_city_repair()
+        panel = self.battle_mode_panel
+        if not panel.mode.get() and panel.garrison.get():
+            panel.garrison.set(False)
+            self.switch_city_garrison()
+        if not panel.mode.get() and panel.assault.get():
+            panel.assault.set(False)
+            self.switch_player_assault()
+        self.update_controls()
+
+    def switch_city_garrison(self):
+        """Authorize garrison only while the world and both checkboxes are ready."""
+        panel = self.battle_mode_panel
+        try:
+            if self.worker is None or not self.ready or self.trial_exclusive or self.closing:
+                raise RuntimeError('请先连接西游幻境地图')
+            self.worker.city_garrison.switch(panel.mode.get() and panel.garrison.get())
+        except Exception as error:
+            panel.garrison.set(False)
+            panel.garrison_status.set('自动驻守未开启：' + str(error).splitlines()[0][:160])
+
     def switch_city_repair(self):
         """Authorize repair and one native diamond acceleration only while both controls are on."""
         panel = self.battle_mode_panel
@@ -399,7 +424,7 @@ class App:
         try:
             self.worker.city_repair.switch(enabled)
         except Exception as error:
-            panel.mode.set(False)
+            panel.repair.set(False)
             panel.status.set('自动修城未开启：' + str(error).splitlines()[0][:160])
 
     def check_city_repair(self):
@@ -410,6 +435,31 @@ class App:
             self.worker.city_repair.check()
         except Exception as error:
             self.battle_mode_panel.status.set('城防检查未提交：' + str(error).splitlines()[0][:160])
+
+    def pick_player_assault(self, coordinates=None):
+        """Ask the primary worker to resolve an entered coordinate or the current map selection."""
+        panel = self.battle_mode_panel
+        if self.worker is None or not self.ready or self.trial_exclusive or self.closing:
+            return
+        try:
+            self.worker.player_assault.request_pick(coordinates)
+            panel.apply_target(None)
+            panel.assault_status.set('正在读取坐标上的主城…' if coordinates is not None else '正在读取游戏中点选的主城…')
+        except Exception as error:
+            panel.assault_status.set('未选定目标：' + str(error).splitlines()[0][:160])
+        self.update_controls()
+
+    def switch_player_assault(self):
+        """Gate player attacks separately from city repair and hero recovery."""
+        panel = self.battle_mode_panel
+        try:
+            if self.worker is None or not self.ready or self.trial_exclusive or self.closing:
+                raise RuntimeError('请先连接西游幻境地图')
+            self.worker.player_assault.switch(panel.mode.get() and panel.assault.get())
+        except Exception as error:
+            panel.assault.set(False)
+            panel.assault_status.set('自动讨伐未开启：' + str(error).splitlines()[0][:160])
+        self.update_controls()
 
     def send_battle_chat(self,message):
         """Delegate only an explicit composer click; battle chat does not depend on a loaded world map."""
@@ -744,11 +794,27 @@ class App:
                 if 'ready' in event:
                     self.ready = event['ready']
                 if event.get('city_repair_stopped'):
-                    self.battle_mode_panel.mode.set(False)
+                    self.battle_mode_panel.repair.set(False)
+                    if not self.ready:
+                        self.battle_mode_panel.mode.set(False)
                 if 'city_repair_snapshot' in event:
                     self.battle_mode_panel.apply_snapshot(event['city_repair_snapshot'])
                 if 'city_repair_status' in event:
                     self.battle_mode_panel.status.set(event['city_repair_status'].splitlines()[0][:240])
+                if event.get('city_garrison_stopped'):
+                    self.battle_mode_panel.garrison.set(False)
+                if 'city_garrison_status' in event:
+                    self.battle_mode_panel.garrison_status.set(event['city_garrison_status'].splitlines()[0][:240])
+                if event.get('player_assault_stopped'):
+                    self.battle_mode_panel.assault.set(False)
+                if 'player_assault_target' in event:
+                    self.battle_mode_panel.apply_target(event['player_assault_target'])
+                if 'player_assault_hero' in event:
+                    self.battle_mode_panel.assault_hero.set('最近出征：' + event['player_assault_hero'])
+                if 'player_assault_receipt' in event:
+                    self.battle_mode_panel.assault_receipt.set('最近结算：' + event['player_assault_receipt'])
+                if 'player_assault_status' in event:
+                    self.battle_mode_panel.assault_status.set(event['player_assault_status'].splitlines()[0][:240])
                 if 'player_busy' in event:
                     self.player_panel.set_busy(event['player_busy'])
                     self.league_members_panel.set_busy(event['player_busy'])

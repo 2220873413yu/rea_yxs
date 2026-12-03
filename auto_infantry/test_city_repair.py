@@ -78,6 +78,57 @@ class CityRepairServiceTests(unittest.TestCase):
         self.reply(remaining=50, seconds=2)
         self.assertEqual(self.bridge.sent, ['query', 'query'])
 
+    def test_repair_defers_while_garrison_reads_the_same_city_roster(self):
+        self.repair.switch(True)
+        self.bridge.state['garrison_pending'] = True
+        self.repair.tick(self.bridge)
+        self.assertEqual(self.bridge.sent, [])
+        self.assertTrue(self.repair.requested)
+        self.bridge.state['garrison_pending'] = False
+        self.repair.tick(self.bridge)
+        self.assertEqual(self.bridge.sent, ['query'])
+
+    def test_explicitly_unsent_repair_rechecks_without_disabling(self):
+        self.repair.switch(True)
+        self.repair.tick(self.bridge)
+        original = self.bridge.city_repair_call
+
+        def invalidate_once(call, generation=None):
+            if call == 'repair':
+                self.bridge.city_repair_call = original
+                return {'sent': False, 'reason': 'stale_defence'}
+            return original(call, generation)
+
+        self.bridge.city_repair_call = invalidate_once
+        self.reply()
+        self.assertTrue(self.repair.enabled)
+        self.assertFalse(self.repair.blocked)
+        self.assertEqual(self.bridge.sent, ['query'])
+        self.clock.return_value += 1
+        self.repair.tick(self.bridge)
+        self.reply()
+        self.assertEqual(self.bridge.sent, ['query', 'query', 'repair'])
+
+    def test_explicitly_unsent_speed_does_not_replay_payment(self):
+        self.repair.switch(True)
+        self.repair.tick(self.bridge)
+        self.reply()
+        original = self.bridge.city_repair_call
+
+        def invalidate_speed(call, generation=None):
+            if call == 'speed':
+                return {'sent': False, 'reason': 'stale_defence'}
+            return original(call, generation)
+
+        self.bridge.city_repair_call = invalidate_speed
+        self.reply(remaining=50, seconds=90)
+        self.assertTrue(self.repair.enabled)
+        self.assertFalse(self.repair.blocked)
+        self.clock.return_value += 1
+        self.repair.tick(self.bridge)
+        self.reply(remaining=50, seconds=89)
+        self.assertEqual(self.bridge.sent, ['query', 'repair', 'query'])
+
     def test_stop_then_start_cannot_accelerate_old_reply(self):
         self.repair.switch(True)
         self.repair.tick(self.bridge)
@@ -132,6 +183,11 @@ for _,id in ipairs({11016,11081,11082,11096}) do
  handlers[id]=list
 end
 function CSLNewfunc(obj, f) return function(...) return f(obj, ...) end end
+local function replaceHandler(id,fn)
+ local list=handlers[id]
+ for i=#list,1,-1 do list[i]=nil end
+ list[1]=fn
+end
 local valid, clock=true, 10000
 function REA_HELPER_SESSION_VALID() return valid end
 function advance(ms) clock=clock+ms end
@@ -154,7 +210,8 @@ CSLTypes={
  ModelManager={sharedInstance=function() return {getModel=function(_,id) return id end} end},
  SLGMainModel=world, SLGMapObjectModel=map, SLGBuildingsController={getInstance=function() return controller end},
  MsgManager=msg, ProtoController={recvSwitch={get=function(_,id) return handlers[id] end},
- addRecvCallback=function(id,f) table.insert(handlers[id],f) end}}
+ addRecvCallback=function(id,f) table.insert(handlers[id],f) end,
+ addRecvCallbackNew=replaceHandler,setRecvCallback=replaceHandler}}
 world.GetMapTimeNow=function() return clock end
 function frame(id, ret, defence, remaining, seconds, diamond, maximum)
  local rsp={ret, {{3,0}, {defence,maximum or 100,4,remaining,0,seconds}}, {0,0,diamond}}
@@ -171,6 +228,14 @@ function sent() return #transmissions end
 function normal_args() return transmissions[2][2][2]==0 and transmissions[2][2][3]:get_Count()==0 end
 function set_repair_items(count) fixtureRepairItems=count end
 function default_speed_args() return next(transmissions[3][2])==nil end
+local nativeReplies=0
+function rebuild(id,viaSet)
+ local p=CSLTypes.ProtoController
+ local replace=viaSet and p.setRecvCallback or p.addRecvCallbackNew
+ replace(id,function() nativeReplies=nativeReplies+1 end)
+end
+function native_replies() return nativeReplies end
+function handler_count(id) return #handlers[id] end
 '''
 
 
@@ -201,6 +266,39 @@ class NativeCityRepairTests(unittest.TestCase):
         with self.assertRaises(Exception):
             self.api.start('speed')
         self.assertEqual(self.g.sent(), 3)
+
+    def test_native_garrison_read_cannot_take_an_inflight_repair_query(self):
+        self.assertTrue(self.api.garrison_probe())
+        self.assertFalse(self.api.garrison_probe())
+        self.assertTrue(json.loads(self.api.status())['garrison_pending'])
+        self.g.frame(11081, 0, 50, 0, 0, None)
+        self.assertFalse(json.loads(self.api.status())['garrison_pending'])
+        self.api.start('query')
+        self.assertFalse(self.api.garrison_probe())
+
+    def test_native_listener_replacement_during_garrison_read_unblocks_repair(self):
+        self.assertTrue(self.api.garrison_probe())
+        self.g.rebuild(11081)
+        self.g.rebuild(11081, True)
+        self.assertEqual(self.g.handler_count(11081), 2)
+        self.g.frame(11081, 0, 108, 0, 0, None, 200)
+        self.assertEqual(self.g.native_replies(), 1)
+        self.assertFalse(json.loads(self.api.status())['garrison_pending'])
+        self.api.start('query')
+        self.g.frame(11081, 0, 108, 0, 0, None, 200)
+        self.assertTrue(json.loads(self.api.start('repair'))['sent'])
+        self.assertEqual(self.g.sent(), 3)
+
+    def test_rebuild_during_repair_preserves_receipt_without_replaying(self):
+        self.begin_repair()
+        self.g.rebuild(11082)
+        self.g.frame(11082, 0, 50, 50, 90, None)
+        self.assertEqual(json.loads(self.api.status())['city']['remaining'], 50)
+        self.assertEqual(self.g.sent(), 2)
+        self.api.close()
+        self.assertEqual(self.g.handler_count(11082), 1)
+        self.g.rebuild(11082)
+        self.assertEqual(self.g.handler_count(11082), 1)
 
     def test_overlapping_manual_repair_invalidates_automation(self):
         self.begin_repair()
@@ -248,6 +346,35 @@ class NativeCityRepairTests(unittest.TestCase):
         self.g.view(123, 125)
         self.assertEqual(json.loads(self.api.status())['attack'], 2)
         self.assertEqual(self.g.sent(), 1)
+
+    def test_new_attack_allows_one_ordinary_repair_from_fresh_snapshot(self):
+        self.api.start('query')
+        self.g.frame(11081, 0, 50, 0, 0, None)
+        self.g.push(41)
+        self.g.view(123, 30)
+        self.assertTrue(json.loads(self.api.start('repair'))['sent'])
+        self.assertTrue(self.g.normal_args())
+        with self.assertRaises(Exception):
+            self.api.start('repair')
+        self.assertEqual(self.g.sent(), 2)
+
+    def test_expired_defence_requires_recheck_before_repair(self):
+        self.api.start('query')
+        self.g.frame(11081, 0, 50, 0, 0, None)
+        self.g.advance(8100)
+        self.assertEqual(json.loads(self.api.start('repair')), {'sent': False, 'reason': 'stale_defence'})
+        self.assertEqual(self.g.sent(), 1)
+        self.api.start('query')
+        self.g.frame(11081, 0, 30, 0, 0, None)
+        self.assertTrue(json.loads(self.api.start('repair'))['sent'])
+        self.assertEqual(self.g.sent(), 3)
+
+    def test_new_attack_after_repair_receipt_leaves_ordinary_repair_running(self):
+        self.begin_repair()
+        self.g.frame(11082, 0, 50, 50, 90, None)
+        self.g.push(41)
+        self.assertEqual(json.loads(self.api.start('speed')), {'sent': False, 'reason': 'stale_defence'})
+        self.assertEqual(self.g.sent(), 2)
 
 
 if __name__ == '__main__':

@@ -6,6 +6,7 @@ local world = mm:getModel(CSLTypes.SLGMainModel)
 local map = mm:getModel(CSLTypes.SLGMapObjectModel)
 local controller = CSLTypes.SLGBuildingsController.getInstance()
 local proto = CSLTypes.ProtoController
+local addCallbackNew, setCallback = proto.addRecvCallbackNew, proto.setRecvCallback
 local sender = assert(package.loaded.MsgManager)
 sender = sender.__instanceDict or sender
 local decoder = assert(package.loaded.MsgDecoder)
@@ -15,6 +16,7 @@ local viewCode = 11016
 local counts = {[11081]=0, [11082]=0, [11096]=0}
 local listeners = {}
 local pending, result, approval, owned
+local garrisonRead=false
 local attack = 0
 local lastPush
 local defenceBaseline
@@ -139,6 +141,7 @@ local function receive(witness, rsp)
  local code = witness.code
  local before = counts[code]
  if before>0 then counts[code]=before-1 end
+ if code==codes.query and counts[code]==0 then garrisonRead=false end
  if not pending or pending.code~=code then
   if code~=codes.query and before==0 then
    approval=nil
@@ -183,6 +186,40 @@ local function onReply(witness, rsp)
  end
 end
 
+-- Register after the game's own callback so the native model and dialogs still receive their replies first.
+local function attachObserver(w)
+ local handlers=assert(proto.recvSwitch:get(w.code),'城防原生回包入口不可用')
+ if w.handler and handlers==w.handlers and handlers:Contains(w.handler) then return end
+ local offset=handlers:get_Count()
+ proto.addRecvCallback(w.code, CSLNewfunc(w,w.observe))
+ w.handlers=handlers
+ w.handler=assert(handlers:get_Item(offset),'城防回包监听未安装')
+end
+
+-- Native controller initialization clears these lists. Reattach before returning to the game dispatcher.
+local function restoreAfterReplacement(register,id,callback)
+ local result=register(id,callback)
+ local w=listeners[tonumber(id)]
+ if active and w then pcall(attachObserver,w) end
+ return result
+end
+
+local function addCallbackNewWrapper(id,callback)
+ return restoreAfterReplacement(addCallbackNew,id,callback)
+end
+
+local function setCallbackWrapper(id,callback)
+ return restoreAfterReplacement(setCallback,id,callback)
+end
+
+-- If a listener was removed outside the native registration path, surface the fault before waiting or writing.
+local function checkListeners()
+ for _,w in pairs(listeners) do
+  assert(proto.recvSwitch:get(w.code)==w.handlers and w.handlers:Contains(w.handler),
+         '城防回包监听已中断，请重新连接助手')
+ end
+end
+
 -- Reset the current authorization without forgetting native requests that may still be outstanding.
 function api.reset()
  pending, result, approval = nil, nil, nil
@@ -196,16 +233,19 @@ function api.start(kind)
  assert(active and sender.sendData==sendWrapper and CSLTypes.MsgManager.sendData==sendWrapper and not pending,
         '城防请求正在处理中或监听失效')
  if sendLua then assert(sender.sendDataLua==sendLuaWrapper, '城防发送监听失效') end
- for _,w in ipairs(listeners) do
-  assert(proto.recvSwitch:get(w.code)==w.handlers and w.handlers:Contains(w.handler), '城防回包监听失效')
- end
+ checkListeners()
  assert(counts[code]==0, '已有同类城防请求，等待结果后再检查')
  if kind~='query' then
   assert(counts[codes.repair]==0 and counts[codes.speed]==0, '已有修城或加速请求，未发送')
   local a=approval
   local now=CSLTypes.SLGMainModel.GetMapTimeNow()
-  assert(a and now>=a.time and now-a.time<=8000 and a.city==city and a.map==mapId and a.attack==attack,
-         '城防数据已变化或过期，未发送')
+  assert(a and a.city==city and a.map==mapId, '本次城防操作没有匹配的授权')
+  -- A new attack queues a recheck on the worker. It does not cancel a fresh ordinary repair.
+  if now<a.time or now-a.time>8000 or (kind=='speed' and a.attack~=attack) then
+   -- No native send has been attempted. The worker can safely obtain a new snapshot.
+   approval=nil
+   return '{"sent":false,"reason":"stale_defence"}'
+  end
   local s=a.state
   if kind=='repair' then
    assert(a.kind=='query' and s.current<s.maximum and s.repairs>0 and s.building~=1 and
@@ -231,8 +271,9 @@ end
 -- Read the latest observed result and push generation without querying the server.
 function api.status()
  context()
- local parts={string.format('"attack":%d,"write_pending":%s', attack,
-   tostring(counts[codes.repair]>0 or counts[codes.speed]>0))}
+ checkListeners()
+ local parts={string.format('"attack":%d,"write_pending":%s,"garrison_pending":%s', attack,
+   tostring(counts[codes.repair]>0 or counts[codes.speed]>0),tostring(garrisonRead))}
  if result then
   if result.error then parts[#parts+1]='"error":"'..result.error..'"'
   else
@@ -248,6 +289,23 @@ function api.status()
  return '{'..table.concat(parts,',')..'}'
 end
 
+-- Share the current city anchor and attack counter without changing the repair scheduler.
+function api.garrison_anchor()
+ local city,mapId=context()
+ return tonumber(city),mapId,attack
+end
+
+-- A defence read used by garrison still participates in the native overlap checks for repair.
+function api.garrison_probe()
+ context()
+ checkListeners()
+ if pending or counts[codes.query]~=0 or counts[codes.repair]~=0 or counts[codes.speed]~=0 then return false end
+ garrisonRead=true
+ controller:sendTSLGGetDefenceInfoReq()
+ if counts[codes.query]==0 then garrisonRead=false end
+ return true
+end
+
 -- Detach just these observers and restore wrappers only while the adapter still owns them.
 function api.close()
  active=false
@@ -255,23 +313,25 @@ function api.close()
  if sender.sendData==sendWrapper then sender.sendData=send end
  if sender.sendDataLua==sendLuaWrapper then sender.sendDataLua=sendLua end
  if decoder.decodePushMessage==pushWrapper then decoder.decodePushMessage=decodePush end
- for _,w in ipairs(listeners) do
+ if proto.addRecvCallbackNew==addCallbackNewWrapper then proto.addRecvCallbackNew=addCallbackNew end
+ if proto.setRecvCallback==setCallbackWrapper then proto.setRecvCallback=setCallback end
+ for _,w in pairs(listeners) do
   if w.handler then pcall(w.handlers.Remove,w.handlers,w.handler) end
  end
 end
 
 local ok, err=pcall(function()
- assert(type(send)=='function' and send==CSLTypes.MsgManager.sendData and type(decodePush)=='function',
+ assert(type(send)=='function' and send==CSLTypes.MsgManager.sendData and type(decodePush)=='function'
+        and type(addCallbackNew)=='function',
         '城防原生接口未就绪')
  local observers={[codes.query]=onReply, [codes.repair]=onReply, [codes.speed]=onReply, [viewCode]=onView}
  for code, observe in pairs(observers) do
-  local handlers=assert(proto.recvSwitch:get(code),'城防原生回包入口不可用')
-  local w={code=code, handlers=handlers}
-  listeners[#listeners+1]=w
-  local offset=handlers:get_Count()
-  proto.addRecvCallback(code, CSLNewfunc(w,observe))
-  w.handler=assert(handlers:get_Item(offset),'城防回包监听未安装')
+  local w={code=code,observe=observe}
+  listeners[code]=w
+  attachObserver(w)
  end
+ proto.addRecvCallbackNew=addCallbackNewWrapper
+ if type(setCallback)=='function' then proto.setRecvCallback=setCallbackWrapper end
  sender.sendData=sendWrapper
  if sendLua then sender.sendDataLua=sendLuaWrapper end
  decoder.decodePushMessage=pushWrapper

@@ -17,6 +17,8 @@ from monster_service import MonsterService
 from league_service import LeagueService
 from beacon_service import BeaconService
 from city_repair_service import CityRepairService
+from city_garrison_service import CityGarrisonService
+from player_assault_service import PlayerAssaultService
 from trial_service import TrialService
 from report_service import ReportService
 from map_index_service import MapIndexService
@@ -137,6 +139,8 @@ class Worker(threading.Thread):
         self.trial = TrialService(self)
         self.report = ReportService(self)
         self.city_repair = CityRepairService(self) if INSTANCE_DIRECTORY is None else None
+        self.city_garrison = CityGarrisonService(self) if INSTANCE_DIRECTORY is None else None
+        self.player_assault = PlayerAssaultService(self) if INSTANCE_DIRECTORY is None else None
         self.recovery_authorized = ()
         self.hero_view_due = 0
         self.collection_queue_signature = None
@@ -269,9 +273,17 @@ class Worker(threading.Thread):
     def stop(self):
         """Revoke all feature action gates before detaching the owned connection."""
         self.closing.set()
+        if self.player_assault is not None:
+            if self.connection is not None:
+                self.connection.player_assault_wake.set()
+            with suppress(Exception):
+                self.player_assault.switch(False)
         if self.city_repair is not None:
             with suppress(Exception):
                 self.city_repair.switch(False)
+        if self.city_garrison is not None:
+            with suppress(Exception):
+                self.city_garrison.switch(False)
         self.report.switch(False)
         self.trial.switch(False)
         self.hunt.switch(False)
@@ -280,6 +292,13 @@ class Worker(threading.Thread):
         self.collection.switch(False)
         self.switch_hero(False)
         self.switch(False)
+
+    def wait_for_cycle(self, connection, delay):
+        """Let return events run only the assault scheduler during an existing worker wait."""
+        if self.player_assault is None:
+            self.closing.wait(delay)
+        else:
+            self.player_assault.wait(connection, delay)
 
     def switch_trial(self, enabled):
         """Give trial scene transitions exclusive ownership; other masters and scheduled hunting remain off afterwards."""
@@ -292,6 +311,12 @@ class Worker(threading.Thread):
                 if self.city_repair is not None:
                     self.city_repair.switch(False)
                     self.publish(city_repair_stopped=True)
+                if self.city_garrison is not None:
+                    self.city_garrison.switch(False)
+                    self.publish(city_garrison_stopped=True)
+                if self.player_assault is not None:
+                    self.player_assault.switch(False)
+                    self.publish(player_assault_stopped=True)
                 self.report.switch(False)
                 self.hunt.switch(False)
                 self.league.switch(False)
@@ -534,12 +559,23 @@ class Worker(threading.Thread):
                         run_epoch = None
                         self.closing.wait(.1)
                         continue
-                    self.city_repair.tick(connection)
-                    self.player_tick(connection)
-                    self.map_index.tick(connection)
-                    self.league_export.tick(connection)
-                self.report.tick(connection)
-                self.poll_hero_view(connection)
+                    if self.player_assault.tick(connection):
+                        self.closing.wait(.15)
+                        continue
+                try:
+                    if self.player_assault is not None:
+                        self.city_garrison.tick(connection)
+                        self.city_repair.tick(connection)
+                        self.player_tick(connection)
+                        self.map_index.tick(connection)
+                        self.league_export.tick(connection)
+                    self.report.tick(connection)
+                    self.poll_hero_view(connection)
+                except Exception as error:
+                    if self.player_assault is None or not self.player_assault.wait_for_map(error):
+                        raise
+                    self.closing.wait(.15)
+                    continue
                 if self.collection.attributes_requested.is_set():
                     try:
                         self.collection.refresh_attributes(connection)
@@ -564,7 +600,7 @@ class Worker(threading.Thread):
                     use_training_speed = self.use_training_speed
                 if not active:
                     run = None
-                    self.closing.wait(0.15)
+                    self.wait_for_cycle(connection, 0.15)
                     continue
                 if run is None or run_epoch != epoch:
                     connection.refresh(selected[0])
@@ -581,7 +617,7 @@ class Worker(threading.Thread):
                 unit = run.next_unit()
                 if unit is None:
                     if len(run.completed) != len(run.selected):
-                        self.closing.wait(.15)
+                        self.wait_for_cycle(connection, .15)
                         continue
                     connection.refresh(selected[0])
                     final_states = {unit: connection.call('status', unit) for unit in selected}
@@ -626,7 +662,7 @@ class Worker(threading.Thread):
                     run.empty_refreshes[unit] += 1
                     if run.empty_refreshes[unit] > 10:
                         raise RuntimeError('训练完成状态未更新，已停止')
-                    self.closing.wait(0.4)
+                    self.wait_for_cycle(connection, 0.4)
                     state = connection.refresh(unit)
                     self.publish(state=state)
                 else:
@@ -673,16 +709,22 @@ class Worker(threading.Thread):
                             state['count'] <= before['count'] and state['remaining_ms'] >= before['remaining_ms']):
                         raise RuntimeError('加速后未观察到训练进度变化，已停止')
                     self.publish(action=action, unit=unit, state=state, status='运行中')
-                self.closing.wait(self.step_delay)
+                self.wait_for_cycle(connection, self.step_delay)
         except Exception as error:
             with self.guard:
                 if self.connection is not None and not self.closing.is_set() and self.reconnect_plan is None:
                     pending_recovery = recovery_plan(self, connection, error)
                     connection.preserve_reconnect = pending_recovery is not None
             was_enabled = self.enabled
+            if self.player_assault is not None:
+                with suppress(Exception):
+                    self.player_assault.switch(False)
             if self.city_repair is not None:
                 with suppress(Exception):
                     self.city_repair.switch(False)
+            if self.city_garrison is not None:
+                with suppress(Exception):
+                    self.city_garrison.switch(False)
             try:
                 self.report.switch(False)
                 self.trial.switch(False)
@@ -697,7 +739,7 @@ class Worker(threading.Thread):
             if not self.closing.is_set():
                 self.publish(enabled=False, hero_enabled=False, collect_enabled=False, hunt_enabled=False, league_enabled=False,
                              beacon_enabled=False, trial_enabled=False, report_enabled=False, report_next_ms=None, ready=False, error=str(error),
-                             city_repair_stopped=True,
+                             city_repair_stopped=True, city_garrison_stopped=True, player_assault_stopped=True,
                              action='helper_reconnect_failed' if self.reconnect_plan is not None else 'helper_connection_stopped',
                              hero_status='连接已停止，自动恢复关闭',
                              status=('已停止：' if was_enabled else '连接已停止：') + str(error))

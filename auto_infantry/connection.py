@@ -98,6 +98,9 @@ class Connection:
         self.trial_generation = 0
         self.report_generation = 0
         self.city_repair_installed = False
+        self.city_garrison_installed = False
+        self.player_assault_installed = False
+        self.player_assault_wake = threading.Event()
         self.response_log = None
         self.on_collection_schedule_failure = None
         self.league_query_installed = False
@@ -166,6 +169,8 @@ class Connection:
             device = frida.get_device_manager().add_remote_device(f'127.0.0.1:{port}')
             self.session = device.attach(pid, realm='emulated')
             self.script = self.session.create_script((ROOT / 'bridge.js').read_text(encoding='utf-8'))
+            if not SECONDARY:
+                self.script.on('message', self.on_player_assault_message)
             self.script.load()
         except Exception:
             self.close()
@@ -231,7 +236,9 @@ class Connection:
             source = 'local reconnectKey=' + json.dumps(self.reconnect_key) + '\n' + (ROOT / 'hunt_reconnect_runtime.lua').read_text(encoding='utf-8')
             self.script.exports_sync.query(source)
             self.script.exports_sync.bindsession(True)
-            self.script.exports_sync.query('if REA_AUTO_INFANTRY and REA_AUTO_INFANTRY.beacon_close then REA_AUTO_INFANTRY.beacon_close() end;'
+            self.script.exports_sync.query('if REA_CITY_GARRISON then REA_CITY_GARRISON.close();REA_CITY_GARRISON=nil end;'
+                                           'if REA_PLAYER_ASSAULT then REA_PLAYER_ASSAULT.close();REA_PLAYER_ASSAULT=nil end;'
+                                           'if REA_AUTO_INFANTRY and REA_AUTO_INFANTRY.beacon_close then REA_AUTO_INFANTRY.beacon_close() end;'
                                            'if REA_AUTO_INFANTRY and REA_AUTO_INFANTRY.league_close then '
                                            'REA_AUTO_INFANTRY.league_close() end;'
                                            'if REA_AUTO_INFANTRY and REA_AUTO_INFANTRY.hunt_close then '
@@ -1285,11 +1292,121 @@ class Connection:
             value = self.script.exports_sync.query(source, 'city_repair' if spending else False, 1, generation)
             return json.loads(value)
 
+    def on_player_assault_message(self, message, _data):
+        """Wake only the assault scheduler on the bridge's own army-return notification."""
+        if message.get('type') == 'send' and message.get('payload') == {'type': 'player_assault_return'}:
+            self.player_assault_wake.set()
+
+    def set_city_garrison_enabled(self, enabled):
+        """Arm only the primary client's garrison generation."""
+        if self.script is None or SECONDARY:
+            if enabled:
+                raise RuntimeError('请先连接主雷电地图')
+            return None
+        return self.script.exports_sync.setgarrisonenabled(bool(enabled))
+
+    def city_garrison_call(self, operation, hero=None, generation=None):
+        """Dispatch fixed own-city operations and gate native chooser and departure by generation."""
+        if SECONDARY or operation not in {'status', 'probe', 'prepare', 'prepared', 'depart', 'cancel'}:
+            raise ValueError('Invalid city garrison operation')
+        if operation == 'depart' and (type(hero) is not int or not 0 < hero <= 10000000):
+            raise ValueError('Invalid city garrison hero')
+        gated = operation in {'prepare', 'depart'}
+        if gated and type(generation) is not int:
+            raise ValueError('City garrison authorization is missing')
+        with self.lock:
+            if not self.city_garrison_installed:
+                self.city_repair_call('install')
+                source = (ROOT / 'city_garrison_runtime.lua').read_text(encoding='utf-8')
+                if self.script.exports_sync.query(source) != 'city_garrison_installed':
+                    raise RuntimeError('主城驻守接口未就绪')
+                self.city_garrison_installed = True
+            argument = str(hero) if operation == 'depart' else ''
+            source = f'return REA_CITY_GARRISON.{operation}({argument})'
+            return json.loads(self.script.exports_sync.query(source, 'garrison' if gated else False, 1, generation))
+
+    def prepare_city_garrison(self, generation, cancelled):
+        """Wait for exactly one matched native chooser response and restore the notifier when done."""
+        prepared = False
+        try:
+            if not self.city_garrison_call('prepare', generation=generation)['sent']:
+                return None
+            until = time.monotonic() + 5
+            while not cancelled() and time.monotonic() < until:
+                state = self.city_garrison_call('prepared')
+                if state['ready']:
+                    prepared = True
+                    return state
+                time.sleep(.1)
+            if not cancelled():
+                raise TimeoutError('服务器未确认可驻守武将名单')
+            return None
+        finally:
+            if not prepared:
+                with contextlib.suppress(Exception):
+                    self.city_garrison_call('cancel')
+
+    def set_player_assault_enabled(self, enabled):
+        """Revoke only player-attack work and return its new bridge generation."""
+        if self.script is None or SECONDARY:
+            if enabled:
+                raise RuntimeError('请先连接主雷电地图')
+            return None
+        return self.script.exports_sync.setassaultenabled(bool(enabled))
+
+    def player_assault_call(self, operation, args=(), generation=None):
+        """Allow fixed primary-world operations with generation gates on queries and actions."""
+        arities = {'pick': 0, 'pick_coordinate': 2, 'capacity': 0, 'query': 0, 'query_status': 0, 'cancel_query': 0,
+                   'depart': 1, 'reject': 1, 'bind': 2, 'watch': 1, 'skip': 1, 'finish': 1}
+        minimum, maximum = (0, 10000) if operation == 'pick_coordinate' else (1, 9007199254740991)
+        if (SECONDARY or operation not in arities or len(args) != arities[operation] or
+                any(type(v) is not int or not minimum <= v <= maximum for v in args)):
+            raise ValueError('Invalid player assault operation')
+        gated = operation in {'query', 'depart', 'skip'}
+        if gated and type(generation) is not int:
+            raise ValueError('Player assault authorization is missing')
+        with self.lock:
+            if not self.player_assault_installed:
+                source = (ROOT / 'player_assault_runtime.lua').read_text(encoding='utf-8')
+                if self.script.exports_sync.query(source) != 'player_assault_installed':
+                    raise RuntimeError('讨伐接口未就绪')
+                self.player_assault_installed = True
+            category = 'assault' if gated else False
+            source = f'return REA_PLAYER_ASSAULT.{operation}({",".join(map(str, args))})'
+            return json.loads(self.script.exports_sync.query(source, category, 1, generation))
+
+    def prepare_player_assault(self, generation, cancelled):
+        """One native hero preflight, followed only by local waits for the matched reply."""
+        prepared = False
+        try:
+            if not self.player_assault_call('query', generation=generation)['sent']:
+                return None
+            end = time.monotonic() + 6
+            while not cancelled() and time.monotonic() < end:
+                state = self.player_assault_call('query_status')
+                if state.get('target_changed'):
+                    return None
+                if state['ready']:
+                    prepared = True
+                    return state['heroes']
+                time.sleep(.1)
+            if cancelled():
+                raise InterruptedError('自动讨伐已关闭')
+            raise TimeoutError('目标或可用武将查询未确认')
+        finally:
+            if not prepared:
+                with contextlib.suppress(Exception):
+                    self.player_assault_call('cancel_query')
+
     def close(self):
         """Remove the caller API, detach hooks, and release the process even after an RPC failure."""
         if self.script is not None:
             with contextlib.suppress(Exception):
+                self.set_city_garrison_enabled(False)
+            with contextlib.suppress(Exception):
                 self.set_city_repair_enabled(False)
+            with contextlib.suppress(Exception):
+                self.set_player_assault_enabled(False)
             # Restore native browsing before other feature teardown can fail independently.
             with contextlib.suppress(Exception):
                 self.script.exports_sync.query('if REA_PLAYER_QUERY_UI then REA_PLAYER_QUERY_UI.close()end;return "profile_ui_restored"')
@@ -1305,8 +1422,14 @@ class Connection:
                 self.script.exports_sync.bindsession(False)
                 if not SECONDARY:
                     with contextlib.suppress(Exception):
+                        self.script.exports_sync.query('if REA_CITY_GARRISON then REA_CITY_GARRISON.close();'
+                                                       'REA_CITY_GARRISON=nil end; return "city_garrison_closed"')
+                    with contextlib.suppress(Exception):
                         self.script.exports_sync.query('if REA_CITY_REPAIR then REA_CITY_REPAIR.close();'
                                                        'REA_CITY_REPAIR=nil end; return "city_repair_closed"')
+                    with contextlib.suppress(Exception):
+                        self.script.exports_sync.query('if REA_PLAYER_ASSAULT then REA_PLAYER_ASSAULT.close();'
+                                                       'REA_PLAYER_ASSAULT=nil end; return "player_assault_closed"')
                 if not self.preserve_reconnect:
                     self.script.exports_sync.query('if REA_HUNT_RECONNECT then REA_HUNT_RECONNECT.close();REA_HUNT_RECONNECT=nil end;return "reconnect_witness_closed"')
                 self.script.exports_sync.query('if REA_PLAYER_QUERY_UI then REA_PLAYER_QUERY_UI.close()end;REA_MAP_INDEX=nil;REA_LEAGUE_QUERY=nil;REA_PLAYER_QUERY=nil;REA_REPORT=nil;if REA_TRIAL then REA_TRIAL.close();REA_TRIAL=nil end;'
@@ -1326,6 +1449,8 @@ class Connection:
                     self.script.unload()
                 self.script = None
                 self.city_repair_installed = False
+                self.city_garrison_installed = False
+                self.player_assault_installed = False
         if self.session is not None:
             with contextlib.suppress(Exception):
                 self.session.detach()

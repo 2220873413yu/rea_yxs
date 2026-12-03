@@ -33,7 +33,36 @@ let reportEnabled = false;
 let reportEpoch = 0;
 let cityRepairEnabled = false;
 let cityRepairEpoch = 0;
+let garrisonEnabled = false;
+let garrisonEpoch = 0;
+let assaultEnabled = false;
+let assaultEpoch = 0;
+let assaultReturnReader = null;
+let assaultReturnSeq = 0;
+let assaultReturnCheckedAt = 0;
 let sessionBound = false;
+
+/** Read the assault-only notification marker from the current Lua stack without running Lua or requesting game data. */
+function readAssaultReturn(state) {
+    const now = Date.now();
+    if (now - assaultReturnCheckedAt < 25) return;
+    assaultReturnCheckedAt = now;
+    const top = getTop(state);
+    try {
+        const {getField, toNumber, field} = assaultReturnReader;
+        getField(state, -10002, field); // Lua 5.1 globals index.
+        const sequence = toNumber(state, -1);
+        if (sequence !== assaultReturnSeq) {
+            assaultReturnSeq = sequence;
+            if (sequence > 0) send({type: 'player_assault_return'});
+        }
+    } catch (_) {
+        // A notification read can fall back to the ordinary assault tick.
+        assaultReturnReader = null;
+    } finally {
+        setTop(state, top);
+    }
+}
 
 /** Copy one Lua result without retaining pointers into the game's Lua heap. */
 function readString(state, index) {
@@ -48,9 +77,19 @@ function readString(state, index) {
 
 /** Execute one queued operation on the existing Lua update thread and restore its stack. */
 function execute(state, task) {
+    if (task.spending === 'assault' && (!assaultEnabled || task.assaultEpoch !== assaultEpoch)) {
+        clearTimeout(task.timer);
+        task.reject(new Error('Player assault switch changed'));
+        return;
+    }
     if (task.spending === 'city_repair' && (!cityRepairEnabled || task.cityRepairEpoch !== cityRepairEpoch)) {
         clearTimeout(task.timer);
         task.reject(new Error('City repair switch changed'));
+        return;
+    }
+    if (task.spending === 'garrison' && (!garrisonEnabled || task.garrisonEpoch !== garrisonEpoch)) {
+        clearTimeout(task.timer);
+        task.reject(new Error('City garrison switch changed'));
         return;
     }
     if ((task.spending === 'report' && (!reportEnabled || task.reportEpoch !== reportEpoch)) ||
@@ -90,7 +129,8 @@ const hook = Interceptor.attach(lua.getExportByName('lua_pcall'), {
     },
     onLeave() {
         updateCount++;
-        if (running || pending.length === 0) return;
+        const observeReturn = assaultEnabled && assaultReturnReader !== null;
+        if (running || (pending.length === 0 && !observeReturn)) return;
         if (!threadNames.has(this.threadId)) {
             try {
                 threadNames.set(this.threadId,
@@ -98,9 +138,14 @@ const hook = Interceptor.attach(lua.getExportByName('lua_pcall'), {
             } catch (_) { threadNames.set(this.threadId, 'unknown'); }
         }
         if (threadNames.get(this.threadId) !== 'UnityMain') return;
-        const task = pending.shift();
         running = true;
-        try { execute(this.luaState, task); } finally { running = false; }
+        try {
+            if (observeReturn) readAssaultReturn(this.luaState);
+            const task = pending.shift();
+            if (task) execute(this.luaState, task);
+        } finally {
+            running = false;
+        }
     }
 });
 
@@ -115,7 +160,7 @@ rpc.exports = {
         spending = spending == null ? false : spending;
         unit = unit == null ? 411 : unit;
         if (typeof source !== 'string' || source.length > 32000) throw new Error('Invalid Lua source');
-        if (![false, true, 'train_speed', 'hero', 'collect', 'hunt', 'league', 'beacon', 'trial', 'report', 'city_repair'].includes(spending)) throw new Error('Invalid spending category');
+        if (![false, true, 'train_speed', 'hero', 'collect', 'hunt', 'league', 'beacon', 'trial', 'report', 'city_repair', 'garrison', 'assault'].includes(spending)) throw new Error('Invalid spending category');
         if ((spending === true || spending === 'train_speed') && ![411, 412, 413, 803].includes(unit)) throw new Error('Unsupported troop identifier');
         if ((spending === 'hero' || spending === 'collect' || spending === 'hunt' || spending === 'league' || spending === 'beacon') && (!Number.isInteger(unit) || unit <= 0 || unit > 10000000)) throw new Error('Unsupported hero');
         if (pending.length >= 8) throw new Error('Lua queue is full');
@@ -129,6 +174,8 @@ rpc.exports = {
                 trialEpoch: expectedHeroEpoch === null ? trialEpoch : expectedHeroEpoch,
                 reportEpoch: expectedHeroEpoch === null ? reportEpoch : expectedHeroEpoch,
                 cityRepairEpoch: expectedHeroEpoch === null ? cityRepairEpoch : expectedHeroEpoch,
+                garrisonEpoch: expectedHeroEpoch === null ? garrisonEpoch : expectedHeroEpoch,
+                assaultEpoch: expectedHeroEpoch === null ? assaultEpoch : expectedHeroEpoch,
                 resolve, reject, timer: null};
             task.timer = setTimeout(() => {
                 const index = pending.indexOf(task);
@@ -267,6 +314,43 @@ rpc.exports = {
         }
         return cityRepairEpoch;
     },
+    /** Revoke queued garrison actions independently of repair and attack. */
+    setgarrisonenabled(value) {
+        garrisonEnabled = value === true;
+        garrisonEpoch++;
+        for (let i = pending.length - 1; i >= 0; i--) {
+            if (pending[i].spending === 'garrison') {
+                const task = pending.splice(i, 1)[0];
+                clearTimeout(task.timer);
+                task.reject(new Error('City garrison switch changed'));
+            }
+        }
+        return garrisonEpoch;
+    },
+    /** Invalidate queued departures and skips across any assault switch change. */
+    setassaultenabled(value) {
+        assaultEnabled = value === true;
+        if (assaultEnabled && assaultReturnReader === null) {
+            const getField = lua.findExportByName('lua_getfield');
+            const toNumber = lua.findExportByName('lua_tonumber');
+            if (getField && toNumber) {
+                assaultReturnReader = {
+                    getField: new NativeFunction(getField, 'void', ['pointer', 'int', 'pointer']),
+                    toNumber: new NativeFunction(toNumber, 'double', ['pointer', 'int']),
+                    field: Memory.allocUtf8String('REA_PLAYER_ASSAULT_RETURN_SEQ'),
+                };
+            }
+        }
+        assaultEpoch++;
+        for (let i = pending.length - 1; i >= 0; i--) {
+            if (pending[i].spending === 'assault') {
+                const task = pending.splice(i, 1)[0];
+                clearTimeout(task.timer);
+                task.reject(new Error('Player assault switch changed'));
+            }
+        }
+        return assaultEpoch;
+    },
     /** Disable the hook and reject queued commands before caller detach. */
     close() {
         enabled = false;
@@ -281,6 +365,10 @@ rpc.exports = {
         reportEnabled = false;
         cityRepairEnabled = false;
         cityRepairEpoch++;
+        garrisonEnabled = false;
+        garrisonEpoch++;
+        assaultEnabled = false;
+        assaultEpoch++;
         reportEpoch++;
         trialEpoch++;
         beaconEpoch++;
