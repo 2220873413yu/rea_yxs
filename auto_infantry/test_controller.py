@@ -268,6 +268,37 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(any(event.get('ready') is False for event in events))
         self.assertTrue(any('兵营正在升级' in event.get('status', '') for event in events))
 
+    def test_training_budget_exhaustion_leaves_hunting_and_collection_enabled(self):
+        """Losing a newly trained soldier cannot grant another attempt or stop other features."""
+        clock = [0.0]
+        game = NaturalTrainingGame(clock, {411: sample(411)})
+        refresh = game.refresh
+
+        def lose_completed_soldier(unit=411):
+            """Return the server snapshot after the soldier completes and is lost."""
+            state = refresh(unit)
+            if game.calls and state['count'] == state['limit']:
+                game.states[unit]['count'] -= 1
+                return game.call('status', unit)
+            return state
+
+        def enable_independent_features(event, worker, current):
+            """Keep independent automation active without invoking real SDK operations."""
+            if event.get('ready'):
+                worker.hunt.enabled = worker.collection.enabled = True
+                worker.hunt.tick = Mock()
+                worker.collection.tick = Mock()
+
+        game.refresh = lose_completed_soldier
+        with patch('controller.time.monotonic', side_effect=lambda: clock[0]):
+            worker, events = run_worker(game, (411,), use_training_speed=False, clock=clock,
+                                        event_hook=enable_independent_features)
+        self.assertEqual(game.calls, [('train', 411)])
+        self.assertFalse(worker.enabled)
+        self.assertTrue(worker.hunt.enabled and worker.collection.enabled)
+        self.assertTrue(any('本轮训练次数已达上限' in event.get('status', '') for event in events))
+        self.assertFalse(any(event.get('ready') is False for event in events))
+
     """Exercise the real serial worker across multiple independently selected troop types."""
 
     def test_assigned_infantry_reaches_cap_without_stopping_other_species(self):
@@ -424,7 +455,7 @@ class SchedulerTests(unittest.TestCase):
 
         worker, events = run_worker(game, (411, 412, 413), event_hook=casualty)
         self.assertFalse(any(event.get('status') == '所选兵种已补满，已自动关闭' for event in events))
-        self.assertTrue(any('本轮训练次数' in event.get('error', '') for event in events))
+        self.assertTrue(any('本轮训练次数' in event.get('status', '') for event in events))
         self.assertEqual(game.calls.count(('train', 411)), 1)
         self.assertFalse(worker.enabled)
 

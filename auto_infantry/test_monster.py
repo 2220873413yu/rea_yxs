@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from monster import HuntOptions, HuntReplan, default_formation, ordered_targets, ring_for
 from monster_service import MonsterService
+from game_log import HuntQueryRejected
 from region_conflict import RegionConflict,RegionRestoreConflict
 
 
@@ -565,6 +566,47 @@ class MonsterServiceTests(unittest.TestCase):
         self.c.query_monster.side_effect=None
         self.tick(111)
         self.c.dispatch_hunt.assert_called_once()
+
+    def test_confirmed_query_refusal_skips_one_target_and_checks_the_next(self):
+        """A read-only refusal neither stops the master nor sends a departure for the rejected target."""
+        second = {**target(), 'target_id': 2, 'x': 100, 'distance': 6}
+        original = self.c.hunt_call.side_effect
+        self.c.hunt_call.side_effect = lambda op, args=(): [target(), second] if op == 'hunt_candidates' else original(op, args)
+        self.c.query_monster.side_effect = [HuntQueryRejected(1, 'detail', -1), {**self.metrics, 'target': second}]
+        self.c.dispatch_hunt.return_value = ({'ret': 0, 'hero_id': 303, 'target_id': 2, 'army_id': 10}, {'heroes': []})
+        self.tick(100)
+        self.assertTrue(self.service.enabled)
+        self.c.dispatch_hunt.assert_not_called()
+        self.tick(101)
+        self.assertEqual([c.args[0] for c in self.c.query_monster.call_args_list], [1, 2])
+        self.assertEqual(self.c.dispatch_hunt.call_args.args[0]['target_id'], 2)
+        self.assertFalse(self.service.automatic_start_blocked())
+
+    def test_three_distinct_query_refusals_pause_search_without_discarding_existing_armies(self):
+        """Stay enabled and track accepted armies, then let an explicit check clear temporary exclusions."""
+        targets = [{**target(), 'target_id': n, 'x': 98 + n, 'distance': 4 + n} for n in range(1, 5)]
+        original = self.c.hunt_call.side_effect
+        self.c.hunt_call.side_effect = lambda op, args=(): targets if op == 'hunt_candidates' else original(op, args)
+        active = {'army_id': 50, 'target_id': 20, 'hero_id': 305, 'skipped': True}
+        self.service.active[50] = active
+        self.schedule.update(queue_limit=3, queue_used=1,
+                             stages=[{**active, 'aim': 3, 'state': 9, 'end_ms': 1100000}])
+
+        def fail_lookup(target_id):
+            """Simulate a target-attributed refusal before formation selection."""
+            raise HuntQueryRejected(target_id, 'heroes', -1)
+
+        self.c.query_monster.side_effect = fail_lookup
+        for now in (100, 101, 102, 103, 110):
+            self.tick(now)
+        self.assertTrue(self.service.enabled)
+        self.assertTrue(self.service.search_paused)
+        self.assertIn(50, self.service.active)
+        self.assertEqual([c.args[0] for c in self.c.query_monster.call_args_list], [1, 2, 3])
+        self.c.dispatch_hunt.assert_not_called()
+        self.service.request_check()
+        self.tick(111)
+        self.assertEqual(self.c.query_monster.call_args.args, (1,))
 
 
 if __name__=='__main__':unittest.main()

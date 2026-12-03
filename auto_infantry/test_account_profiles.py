@@ -298,6 +298,28 @@ class AccountLoginTests(unittest.TestCase):
         transport.restart.assert_called_once_with(self.cancel, None)
         self.service._finish_login.assert_called_once_with(self.connection, self.cancel, publish, None, 0, 1, 0)
 
+    def test_cold_switch_loads_game_before_restoring_the_selected_profile(self):
+        """A saved profile must wait for the launched game before the normal switch continues."""
+        transport = self.service.transport
+        transport.pid.return_value = None
+        saved = dict(role=dict(mobile_platform=0, open_platform=1), no_auto_login=0)
+        self.service.store.load.return_value = saved
+        self.service.call.return_value = '1'
+        self.service._finish_login = Mock(return_value=('logged', 'saved'))
+
+        @contextmanager
+        def bridge(cancel):
+            """Check the cold launch precedes the first game connection."""
+            transport.launch.assert_called_once_with()
+            yield self.connection
+
+        self.service.connection = bridge
+        publish = Mock()
+        self.assertEqual(self.service._login(self.cancel, publish, 'test-profile', None), ('logged', 'saved'))
+        self.service.call.assert_called_once_with(self.connection, 'pause')
+        transport.restart.assert_called_once_with(self.cancel, saved)
+        self.service._finish_login.assert_called_once_with(self.connection, self.cancel, publish, saved, 0, 1, 0)
+
     def test_startup_bridge_can_be_recreated_before_any_authentication(self):
         """Libraries can appear before the emulated Lua bridge is ready; retry only this local initialization."""
         first,second=Mock(),Mock()
@@ -395,8 +417,8 @@ class AccountLoginTests(unittest.TestCase):
     def test_refusal_marks_profile_without_retrying_or_overwriting_ticket(self):
         """A rejected native authentication keeps the old saved profile and marks it for a deliberate scan."""
         self.service.store.load.return_value = profile()
-        self.service.call = Mock(side_effect=['0', 'true'])
-        self.service.identity = Mock(return_value=dict(openid='alice', sdk_platform=1, token=b'fake-access'))
+        checks = dict(identity_ok=True, platform_ok=True, sdk_ticket_present=True)
+        self.service.call = Mock(side_effect=['0', checks, 'true'])
         self.service._agreement = Mock()
         self.service._authenticated = Mock(side_effect=TicketExpired('请重新扫码'))
 
@@ -405,11 +427,46 @@ class AccountLoginTests(unittest.TestCase):
             """Supply one isolated bridge for the pre-restart pause and the new process authentication."""
             yield self.connection
         self.service.connection = bridge
-        with self.assertRaises(TicketExpired):
+        with patch('account_service.log_restore_checks'), self.assertRaises(TicketExpired):
             self.service.login(self.cancel, Mock(), profile_id='a' * 64)
         self.service.store.mark_scan_required.assert_called_once_with('a' * 64)
         self.service.store.save.assert_not_called()
-        self.assertEqual([c.args[1] for c in self.service.call.call_args_list], ['pause', 'restore', 'cancel_auth'])
+        self.assertEqual([c.args[1] for c in self.service.call.call_args_list],
+                         ['pause', 'restore_checks', 'restore', 'cancel_auth'])
+
+    def test_restore_checks_wait_for_sdk_without_querying_private_identity(self):
+        """A slow SDK gets a bounded second check, using only the three reported booleans."""
+        pending = dict(identity_ok=False, platform_ok=False, sdk_ticket_present=False)
+        ready = dict(identity_ok=True, platform_ok=True, sdk_ticket_present=True)
+        self.service.call.side_effect = [pending, ready]
+        with patch('account_service.log_restore_checks') as log, patch.object(self.cancel, 'wait') as wait:
+            self.service._wait_for_restored_sdk(self.connection, self.cancel, Mock(), {'openid': 'alice'}, 1)
+        wait.assert_called_once()
+        self.assertEqual([c.args[1] for c in self.service.call.call_args_list], ['restore_checks', 'restore_checks'])
+        self.assertEqual([c.kwargs for c in log.call_args_list], [pending, ready])
+
+    def test_local_sdk_timeout_does_not_mark_saved_profile_scan_required(self):
+        """A local readiness timeout before authentication keeps the saved account status."""
+        self.service.store.load.return_value = profile()
+        self.service.transport.startup_auto_paused.return_value = True
+        self.service._agreement = Mock()
+        self.service.call.side_effect = [
+            dict(identity_ok=False, platform_ok=False, sdk_ticket_present=False), 'authentication_stopped',
+        ]
+
+        @contextmanager
+        def bridge(cancel):
+            """Supply the simulated restarted game connection."""
+            yield self.connection
+
+        self.service.connection = bridge
+        with patch('account_service.RESTORE_CHECK_SECONDS', 0), patch('account_service.log_restore_checks'):
+            with self.assertRaisesRegex(AccountError, 'SDK 未能加载'):
+                self.service.login(self.cancel, Mock(), profile_id='a' * 64)
+        self.service.store.mark_scan_required.assert_not_called()
+        self.service.store.save.assert_not_called()
+        self.assertEqual([call.args[1] for call in self.service.call.call_args_list],
+                         ['restore_checks', 'cancel_auth'])
 
     def test_known_expired_profile_does_not_repeat_restart_or_authentication(self):
         """Once scan-required is recorded, selecting that profile cannot silently retry its old credentials."""

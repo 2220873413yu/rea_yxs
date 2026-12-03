@@ -1,10 +1,10 @@
 """Verify actual JCE departure/quick-combat attribution and revocable hunting transport gates."""
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from connection import Connection
 from monster import HuntReplan
-from game_log import GameResponseLog,HuntRejected
+from game_log import GameResponseLog, HuntRejected, HuntQueryRejected, HuntQueryReplies
 from test_collection_receipts import request,response
 
 
@@ -48,6 +48,45 @@ class MonsterReceiptTests(unittest.TestCase):
         with self.assertRaises(HuntRejected) as caught:
             self.log(11010,hunt_request(),hunt_response(ret=6109)).wait_hunt(303,2792)
         self.assertEqual(caught.exception.ret,6109)
+
+    def test_hunt_query_refusal_is_read_from_wire_when_native_notification_is_missing(self):
+        """Return the exact -1 reason before the timeout and release the read observer."""
+        sent = b'\x01' + (2792).to_bytes(2, 'big') + b'\x10\x03'
+        refused = b'\x00\xff\x11' + (2792).to_bytes(2, 'big') + b'\x20\x03'
+        c = Connection()
+        c.response_log = Mock()
+        c.response_log.drain.side_effect = [[], self.log(11012, sent, refused).drain()]
+        status = dict(target_id=2792, detail_seq=1, available_seq=1, ready=False,
+                      detail_ret=-999, available_ret=-999)
+        c.hunt_call = Mock(return_value=status)
+        with patch('connection.time.monotonic', side_effect=[0, 0, .3, .3]):
+            with self.assertRaises(HuntQueryRejected) as caught:
+                c.query_monster(2792)
+        self.assertEqual((caught.exception.target_id, caught.exception.query, caught.exception.ret), (2792, 'heroes', -1))
+        self.assertEqual([call.args[0] for call in c.hunt_call.call_args_list],
+                         ['hunt_status', 'hunt_query', 'hunt_status', 'hunt_cancel_query'])
+
+    def test_hunt_query_wire_ignores_unowned_and_ambiguous_refusals(self):
+        """Unowned, duplicate, or wrong-aim activity cannot become a rejected target."""
+        sent = b'\x01' + (2792).to_bytes(2, 'big') + b'\x10\x03'
+        refused = b'\x00\xff\x11' + (2792).to_bytes(2, 'big') + b'\x20\x03'
+        request_record, reply_record = self.log(11012, sent, refused).drain()
+        for records in ([reply_record], [request_record, request_record, reply_record],
+                        [request_record, {**reply_record, 'body': refused[:-1] + b'\x01'}],
+                        [request_record, {**reply_record, 'body': refused[:3] + (2793).to_bytes(2, 'big') + refused[-2:]}]):
+            with self.subTest(records=records):
+                HuntQueryReplies(2792).check(records)
+
+    def test_hunt_query_without_a_matching_reply_still_times_out(self):
+        """Keep the old timeout when neither the native observer nor the wire log confirms a rejection."""
+        c = Connection()
+        c.hunt_call = Mock(return_value={'target_id': 2792, 'detail_seq': 1, 'available_seq': 1})
+        c.response_log = Mock()
+        c.response_log.drain.side_effect = [[], []]
+        with self.assertRaises(TimeoutError):
+            c.query_monster(2792, timeout=0)
+        self.assertEqual([call.args[0] for call in c.hunt_call.call_args_list],
+                         ['hunt_status', 'hunt_query', 'hunt_cancel_query'])
 
     def test_skip_attributes_completion_and_defeat_without_claiming_victory(self):
         """Completed server defeat remains defeat, and another army/target cannot satisfy our skip."""

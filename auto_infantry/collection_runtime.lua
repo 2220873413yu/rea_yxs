@@ -39,10 +39,13 @@ function api.collect_push_status()
  return string.format('{"seq":%d}',pushSeq)
 end
 
--- Export server-provided stage deadlines with the same server clock; never estimate from resource rates.
+-- Read server stage deadlines with a 15-second window and report both flags from the same failed snapshot.
 function api.collect_schedule()
- local world=api.read_hero_state()
- assert(world.fresh and world.army_known,'Fresh army state is required for collection scheduling')
+ local world=api.read_hero_state(nil,15000)
+ if not (world.fresh and world.army_known) then
+  error(string.format('Fresh army state is required for collection scheduling [fresh=%s army_known=%s]',
+   tostring(world.fresh),tostring(world.army_known)))
+ end
  local rows={}
  local armies=main._myActionState[2]
  for i=0,armies:get_Count()-1 do
@@ -59,10 +62,11 @@ function api.collect_schedule()
   ',"stages":['..table.concat(rows,',')..']}'
 end
 
--- Read live stock and carried resource items from all own armies, including manual trips and returns.
+-- Read live stock and carried resources, distinguishing expired snapshots from unknown armies.
 function api.collect_balance_state()
  local world=api.read_hero_state()
- assert(world.fresh and world.army_known,'Fresh army state is required for resource balancing')
+ assert(world.army_known,'Army state is unconfirmed for resource balancing')
+ assert(world.fresh,'Fresh army state is required for resource balancing')
  local stock=main:getMySLGResource()
  assert(type(stock)=='table','Current resource stock unavailable')
  for k=1,3 do assert(type(stock[k])=='number' and stock[k]>=0,'Invalid current resource stock') end

@@ -4,9 +4,10 @@ import threading
 import time
 from dataclasses import replace
 
-from collection import CollectionOptions, CollectionRun, CollectionReplan, collection_queue_reason, candidate_targets, best_collector, quantity_allowed, collection_slot_available, active_resource_targets, RESOURCE_NAMES
+from collection import CollectionOptions, CollectionRun, CollectionReplan, CollectionBalanceUnavailable, collection_queue_reason, candidate_targets, best_collector, quantity_allowed, collection_slot_available, active_resource_targets, RESOURCE_NAMES
 from collection_wakeup import CollectionWakeup
 from collection_display import team_snapshot
+from connection import read_collection_schedule
 from game_log import CollectionRejected, ResourceMissing
 from resource_preferences import remove_coordinate
 from collection_balance import balanced_candidates, collection_resource_order
@@ -128,7 +129,7 @@ class CollectionService:
         try:
             roster = connection.refresh_heroes()
             queue = connection.collection_call('collect_status')
-            schedule = connection.collection_call('collect_schedule')
+            schedule = read_collection_schedule(connection, 'after_departure_rejection', request_sent=True)
         except Exception as refresh_error:
             if connection_lost(refresh_error):
                 raise
@@ -216,7 +217,7 @@ class CollectionService:
             roster = connection.refresh_heroes()
             self.owner.publish(hero_roster=roster)
             queue = connection.collection_call('collect_status')
-            schedule = connection.collection_call('collect_schedule')
+            schedule = read_collection_schedule(connection, 'round_start')
             with self.owner.guard:
                 if not self.alive(run, epoch):
                     return
@@ -260,7 +261,7 @@ class CollectionService:
                 balance = planned['balance']
                 roster = planned['roster'] or roster
                 # Income queries can overlap a return or manual dispatch; reconcile before selecting a new target.
-                schedule = connection.collection_call('collect_schedule')
+                schedule = read_collection_schedule(connection, 'after_resource_balance')
                 queue = connection.collection_call('collect_status')
                 with self.owner.guard:
                     if not self.alive(run, epoch):
@@ -390,6 +391,16 @@ class CollectionService:
             else:
                 message = '暂无可出征英雄' if no_eligible_hero else '暂无符合条件的可采点'
             self.owner.publish(collection_status=message + '；' + self.schedule_status())
+        except CollectionBalanceUnavailable as error:
+            with self.owner.guard:
+                if not self.alive(run, epoch):
+                    return
+                run.plan = None
+                run.needs_recovery = False
+                self.due = self.wakeup.next_deadline
+                self.owner.sync_recovery_gate()
+                self.owner.publish(action='collection_balance_wait', stage=error.stage, reason=error.reason,
+                                   request_sent=False, collection_status=f'{error}，本轮未派队；{self.schedule_status()}')
         except CollectionReplan as error:
             # Only a typed, definitely-unsent result reaches here; transport/receipt errors still stop below.
             with self.owner.guard:

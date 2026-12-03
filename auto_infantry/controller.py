@@ -7,7 +7,7 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
-from connection import Connection, BarrackUnavailable
+from connection import Connection, BarrackUnavailable, read_collection_schedule
 from units import UNIT_NAMES, checked_units
 from hero_recovery import choose_recovery, verify_recovery
 from hero_preferences import checked_heroes
@@ -22,12 +22,16 @@ from report_service import ReportService
 from map_index_service import MapIndexService
 from league_export import LeagueExportService
 from hunt_reconnect import connection_lost, recovery_plan
-from instance_config import INSTANCE_DIRECTORY, role_preferences
+from instance_config import INSTANCE_DIRECTORY, assistant_log_path, role_preferences
 
 
 def owned_soldiers(state):
     """Count available plus army-assigned soldiers; both consume the server's per-species limit."""
     return state['count'] + state.get('deployed', 0)
+
+
+class TrainingBudgetExhausted(RuntimeError):
+    """The current run has no training attempts left, independent of connection health."""
 
 
 class RunBudget:
@@ -40,7 +44,7 @@ class RunBudget:
         self.speeds = gap * (math.ceil(state['duration_ms'] / 300000) + 1)
 
     def choose(self, state, use_training_speed=False):
-        """Fill normal slots without items, or explicitly accelerate within the initial capacity budget."""
+        """Choose within the initial capacity budget and signal when this training run must stop."""
         if state['limit'] != self.limit:
             raise RuntimeError('兵种上限发生变化，已停止')
         if owned_soldiers(state) >= state['limit']:
@@ -53,7 +57,7 @@ class RunBudget:
                 return 'train'
             if state['pending'] > 0:
                 return 'wait' if state['remaining_ms'] > 0 else 'refresh'
-            raise RuntimeError('本轮训练次数已达上限，可能持续损兵；已停止')
+            raise TrainingBudgetExhausted('本轮训练次数已达上限，可能持续损兵；自动造兵已关闭')
         if state['items'] <= 0:
             raise RuntimeError('紫色五分钟训练加速已用完')
         if state['pending'] > 0:
@@ -63,7 +67,7 @@ class RunBudget:
                 raise RuntimeError('本轮加速次数已达上限，已停止')
             return 'speed'
         if self.trains <= 0:
-            raise RuntimeError('本轮训练次数已达上限，可能持续损兵；已停止')
+            raise TrainingBudgetExhausted('本轮训练次数已达上限，可能持续损兵；自动造兵已关闭')
         return 'train'
 
     def consume(self, action):
@@ -123,7 +127,7 @@ class Worker(threading.Thread):
         self.step_delay = 0.3
         self.connection = None
         self.allow_scheduled_hunt = True
-        self.log_path = Path(__file__).with_name('actions.jsonl')
+        self.log_path = assistant_log_path('actions.jsonl')
         self.resource_path = None
         self.collection_review_pending = False
         self.collection = CollectionService(self)
@@ -471,7 +475,7 @@ class Worker(threading.Thread):
                 queue = connection.collection_call('collect_status')
                 if not queue.get('queue_known'):
                     raise RuntimeError('采集队伍额度未确认')
-                connection.collection_call('collect_schedule')
+                read_collection_schedule(connection, 'reconnect')
                 with self.guard:
                     if self.closing.is_set():
                         raise InterruptedError('重连恢复已取消')
@@ -490,6 +494,7 @@ class Worker(threading.Thread):
     def run(self):
         """Serialize world features and main-city writes over one owned game connection."""
         connection = Connection()
+        connection.on_collection_schedule_failure = self.publish
         run = None
         run_epoch = None
         pending_recovery = None
@@ -504,7 +509,6 @@ class Worker(threading.Thread):
                 zone, map_id = connection.current_map_scope()
                 paths = role_preferences(INSTANCE_DIRECTORY, connection.role_id, zone, map_id)
                 self.resource_path = paths['resources']
-                self.log_path = paths['heroes'].parent / 'actions.jsonl'
                 self.resource_path.parent.mkdir(parents=True, exist_ok=True)
                 self.publish(instance_scope=dict(role=connection.role_id, zone=zone, map_id=map_id))
             else:
@@ -600,7 +604,14 @@ class Worker(threading.Thread):
                                  status='兵营正在升级或升级状态未确认，自动造兵已关闭；升级完成后请重新开启')
                     continue
                 budget = run.budgets[unit]
-                action = budget.choose(state, use_training_speed)
+                try:
+                    action = budget.choose(state, use_training_speed)
+                except TrainingBudgetExhausted as error:
+                    with self.guard:
+                        if self.enabled and self.epoch == run_epoch and not self.closing.is_set():
+                            self.switch(False)
+                            self.publish(enabled=False, state=state, status=str(error))
+                    continue
                 if action == 'complete':
                     run.completed.add(unit)
                     self.publish(unit_done=unit, state=state, status=f'{UNIT_NAMES[unit]}已满，正在检查其他所选兵种')

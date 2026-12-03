@@ -47,6 +47,12 @@ SECONDARY = DEVICE != PRIMARY_DEVICE
 DEVICE_ID = os.environ.get('REA_HELPER_DEVICE_ID', '')
 
 
+def assistant_log_path(filename, device=DEVICE):
+    """Place desktop diagnostics at the project root, with serials separating secondary devices."""
+    path = Path(__file__).resolve().parent.parent / filename
+    return path if device == PRIMARY_DEVICE else path.with_stem(f'{path.stem}-{device}')
+
+
 def instance_directory(device, device_id):
     """Use the emulator serial and Android identity to isolate accounts and files from a replaced instance."""
     if not re.fullmatch(r'emulator-[0-9]{4,5}', device) or not re.fullmatch(r'[0-9a-f]{16}', device_id):

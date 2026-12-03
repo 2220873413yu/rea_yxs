@@ -63,8 +63,8 @@ function api.note_army_push(army)
  activityPushSeq=activityPushSeq+1
 end
 
--- Read one requested hero and fresh-response generations, conservatively excluding any active army.
-local function snapshot(heroId)
+-- Read one hero and its response generations. Use the three-second guard unless a read-only caller supplies a window in milliseconds.
+local function snapshot(heroId,maxAgeMs)
  heroId=heroId or 303
  assert(type(heroId)=='number' and heroId==math.floor(heroId) and heroId>0 and heroId<=10000000, 'Invalid hero identifier')
  assert(main.mIsMapLoaded and main.mTSLGLoginMapRsp==boundMap and main.mMapConfigID==boundConfig,
@@ -111,7 +111,7 @@ local function snapshot(heroId)
  end
  local found=type(hero)=='table' and type(hero[2])=='number' and type(hero[3])=='number' and hero[3]>=0
  local age=math.max(now-heroSeen,now-armySeen)
- local fresh=heroSeq>0 and armySeq>0 and age>=0 and age<=3000
+ local fresh=heroSeq>0 and armySeq>0 and age>=0 and age<=(maxAgeMs or 3000)
  local name=heroNames[heroId] or tostring(heroId)
  if found and not heroNames[heroId] then
   local config=CSLTypes.DBSearcher.sharedInstance():searchHeroInfoByStarAndGroup(1,heroId)

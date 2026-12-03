@@ -2,11 +2,10 @@
 from copy import deepcopy
 from datetime import datetime
 import json
-from pathlib import Path
 import time
 
 import frida
-from instance_config import INSTANCE_DIRECTORY
+from instance_config import assistant_log_path
 
 RECONNECT_DELAY = 600
 
@@ -42,6 +41,7 @@ def recovery_plan(worker, connection, error):
         'hunt': {
             'options': hunt.options, 'active': deepcopy(hunt.active),
             'ignored': set(hunt.ignored), 'completed': set(hunt.completed), 'home': hunt.home,
+            'query_rejected': set(hunt.query_rejected),
             'refresh_round': hunt.refresh_round, 'enabled': hunt.enabled, 'search_paused': hunt.search_paused,
             'scheduled': scheduled, 'auto_refresh': deepcopy(hunt.auto_refresh),
             'auto_start_pending': hunt.auto_start_epoch is not None, 'refresh': deepcopy(hunt.refresh),
@@ -52,7 +52,7 @@ def recovery_plan(worker, connection, error):
 def log_reconnect(action, reason, **fields):
     """Append a UI-owned reconnect event without serializing its private recovery plan."""
     try:
-        path = INSTANCE_DIRECTORY / 'actions.jsonl' if INSTANCE_DIRECTORY is not None else Path(__file__).with_name('actions.jsonl')
+        path = assistant_log_path('actions.jsonl')
         with path.open('a', encoding='utf-8') as log:
             log.write(json.dumps({'time': datetime.now().isoformat(), 'action': action,
                                   'reason': reason, **fields}, ensure_ascii=False) + '\n')

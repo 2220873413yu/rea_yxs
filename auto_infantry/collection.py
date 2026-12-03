@@ -14,6 +14,16 @@ class CollectionReplan(RuntimeError):
         self.reason=reason
 
 
+class CollectionBalanceUnavailable(RuntimeError):
+    """A resource balance read is still unconfirmed after its bounded refresh."""
+
+    def __init__(self, stage, reason):
+        """Keep the failed read stage and the state that blocked it for the scheduler log."""
+        super().__init__('资源分配快照已过期' if reason == 'stale_snapshot' else '资源分配的队伍状态未确认')
+        self.stage = stage
+        self.reason = reason
+
+
 def collection_queue_reason(state):
     """Separate unavailable capacity from expired evidence; only fresh counts may be described as full."""
     reason=state.get('queue_reason')

@@ -56,6 +56,28 @@ class ReceiptTests(unittest.TestCase):
 class DispatchTransportTests(unittest.TestCase):
     """Confirm the connection issues one guarded call and then checks activity without another dispatch."""
 
+    def test_schedule_failure_after_receipt_logs_flags_and_preserves_single_send(self):
+        """A failed schedule check records that departure was already sent and still propagates the error."""
+        connection = Connection()
+        connection.response_log = Mock()
+        connection.on_collection_schedule_failure = Mock()
+        connection.hero_call = Mock(return_value=hero_roster(hero_state(remaining_ms=0)))
+        connection.refresh_heroes = Mock()
+        failure = RuntimeError('Fresh army state is required for collection scheduling [fresh=true army_known=false]')
+        connection.collection_call = Mock(side_effect=['sent', failure])
+        target = dict(target_id=2792, kind=3, level=2, detail_seq=1, available_seq=1, scope_radius=20, x=101, y=191)
+
+        with self.assertRaises(RuntimeError) as raised:
+            connection.dispatch_collection({'target': target}, 303, 9)
+
+        self.assertIs(raised.exception, failure)
+        self.assertEqual([call.args[0] for call in connection.collection_call.call_args_list],
+                         ['collect_dispatch', 'collect_schedule'])
+        connection.response_log.wait_collection.assert_called_once_with(303, 2792)
+        connection.on_collection_schedule_failure.assert_called_once_with(
+            action='collection_schedule_failed', stage='after_departure_receipt', request_sent=True,
+            fresh=True, army_known=False, max_age_ms=15000)
+
     def test_one_send_requires_receipt_and_busy_activity(self):
         """Accepted departure receipts still require refreshed activity, avoiding a second idle-looking send."""
         connection = Connection()

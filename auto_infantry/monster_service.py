@@ -3,11 +3,14 @@ import time
 from contextlib import nullcontext
 
 from collection_wakeup import CollectionWakeup
+from game_log import HuntQueryRejected
 from monster import HuntOptions, HuntReplan, default_formation, ordered_targets, ring_for
 from monster_discovery import MonsterDiscovery
 from monster_refresh import MonsterRefresh
 from region_conflict import RegionConflict,RegionRestoreConflict
 from hunt_reconnect import SessionUnsent, SessionAccepted, connection_lost
+
+HUNT_QUERY_FAILURE_LIMIT = 3
 
 
 class MonsterService:
@@ -22,6 +25,8 @@ class MonsterService:
         self.uncertain = False
         self.completed = set()
         self.ignored = set()
+        self.query_rejected = set()
+        self.query_failure_streak = 0
         self.waiting = {}
         self.due = float('inf')
         self.poll_due = 0
@@ -42,7 +47,7 @@ class MonsterService:
         self.search_paused = False
 
     def switch(self, enabled, options=None):
-        """Clear weak exclusions on enable and revoke old commands while retaining accepted armies."""
+        """Start a new search run or revoke commands while retaining accepted armies."""
         with self.owner.guard:
             if enabled:
                 if self.uncertain:
@@ -65,6 +70,8 @@ class MonsterService:
             self.candidates = None
             self.waiting.clear()
             self.search_paused = False
+            self.query_rejected.clear()
+            self.query_failure_streak = 0
             self.signature = None
             self.poll_due = 0
             self.refresh = MonsterRefresh()
@@ -74,13 +81,15 @@ class MonsterService:
                 self.owner.connection.set_hunt_enabled(self.enabled)
 
     def request_check(self):
-        """Recheck temporary blockers without clearing confirmed weak coordinates from the current run."""
+        """Retry temporarily blocked targets while preserving confirmed weak coordinates."""
         with self.owner.guard:
             if self.enabled:
                 self.search_paused = False
                 self.wakeup.pending = True
                 self.candidates = None
                 self.waiting.clear()
+                self.query_rejected.clear()
+                self.query_failure_streak = 0
                 self.discovery.rescan()
 
     def automatic_start_blocked(self):
@@ -204,7 +213,7 @@ class MonsterService:
                                          'server_now_ms': schedule['server_now_ms']})
 
     def tick(self, connection):
-        """Process arrivals and configured rescan hints, then discover or dispatch only with confirmed free capacity."""
+        """Track existing armies and search with confirmed capacity; isolate rejected pre-departure target reads."""
         if self.owner.closing.is_set():
             return
         self.scheduled_start_tick(connection, time.monotonic())
@@ -244,6 +253,8 @@ class MonsterService:
                 self.discovery.rescan()
                 self.completed.clear()
                 self.waiting.clear()
+                self.query_rejected.clear()
+                self.query_failure_streak = 0
                 self.candidates = None
                 self.publish('按地图配置刷新提示开始重新扫描，逐个核实服务器实际目标')
             reserved = {r['target_id'] for r in schedule['monsters']} | {r['target_id'] for r in self.active.values()}
@@ -255,6 +266,7 @@ class MonsterService:
                 self.candidates = ordered_targets(self.discovery.records.values(), self.options.radius,
                                                    self.completed, self.ignored, reserved)
             self.candidates = [r for r in self.candidates if r['target_id'] not in reserved and
+                               r['target_id'] not in self.query_rejected and
                                r['target_id'] not in self.completed and (r['x'], r['y']) not in self.ignored and
                                (r['x'], r['y']) not in self.waiting]
             region = self.discovery.next_region(self.candidates[0]['distance'] if self.candidates else float('inf'))
@@ -282,6 +294,24 @@ class MonsterService:
             self.publish(f"正在检查主城{ring}格内目标（{candidate['x']},{candidate['y']}），优先近处")
             connection.prepare_collection()
             self.attack_with_region_recheck(connection,candidate,schedule,epoch,generation)
+        except HuntQueryRejected as error:
+            with self.owner.guard:
+                if not self.alive(epoch):
+                    return
+                self.query_rejected.add(error.target_id)
+                self.query_failure_streak += 1
+                paused = self.query_failure_streak >= HUNT_QUERY_FAILURE_LIMIT
+                if paused:
+                    self.search_paused = True
+                    self.wakeup.pending = False
+                    self.query_failure_streak = 0
+                else:
+                    self.wakeup.pending = True
+                suffix = ('连续3个目标查询失败，暂停新增搜索；现有队伍继续跟踪' if paused
+                          else '已跳过该目标，继续核对其他目标')
+                self.publish(f'{error}，未发送出征；{suffix}', action='hunt_query_rejected',
+                             target_id=error.target_id, query=error.query, ret=error.ret,
+                             request_sent=False, search_paused=paused)
         except HuntReplan:
             with self.owner.guard:
                 if not self.alive(epoch):return
@@ -329,6 +359,8 @@ class MonsterService:
             self.options = plan['options']
             self.active, self.completed = active, completed
             self.ignored = set(plan['ignored'])
+            self.query_rejected = set(plan.get('query_rejected', ()))
+            self.query_failure_streak = 0
             self.home = plan['home']
             self.refresh_round = plan['refresh_round']
             self.epoch += 1
@@ -374,7 +406,7 @@ class MonsterService:
                 self.publish('目标区域有变化，重新核对一次；不复用旧详情或阵容')
 
     def attack_candidate(self, connection, candidate, schedule, epoch, generation):
-        """Requery a loaded catalog target and preserve native eligibility, reservations and attributed receipts."""
+        """Requery a catalog target, reset the read-failure streak, and preserve guarded departure receipts."""
         if not self.alive(epoch):
             return
         metrics = connection.query_monster(candidate['target_id'])
@@ -384,6 +416,7 @@ class MonsterService:
                 return
             if any(t[k] != candidate[k] for k in ('target_id', 'config_id', 'x', 'y')):
                 raise RuntimeError('野怪详情与地图候选不符，未派出')
+            self.query_failure_streak = 0
             self.discovery.merge([t])
             if not (t['fresh'] and t['visible'] and t['idle']):
                 self.candidates = None

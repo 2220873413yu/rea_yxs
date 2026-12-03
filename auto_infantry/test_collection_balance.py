@@ -3,6 +3,7 @@ import json
 import unittest
 from unittest.mock import Mock
 
+from collection import CollectionBalanceUnavailable
 from collection_balance import resource_balance, balanced_candidates, same_kind_limit
 from connection import Connection
 
@@ -136,9 +137,35 @@ class ForecastTransportTests(unittest.TestCase):
         c.refresh_heroes.assert_called_once();c.query_collection.assert_not_called()
         c.collection_call.side_effect=RuntimeError('Fresh army state is required for resource balancing')
         c.refresh_heroes.reset_mock()
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(CollectionBalanceUnavailable) as error:
             c.collection_balance(lambda:False)
+        self.assertEqual((error.exception.stage, error.exception.reason), ('initial_snapshot', 'stale_snapshot'))
         c.refresh_heroes.assert_called_once()
+
+    def test_final_read_refreshes_once_without_repeating_the_forecast_queries(self):
+        """A stale result after forecast reads gets one state refresh without re-querying any target."""
+        before = snapshot([army()])
+        final = snapshot(iron=50000)
+        c = self.connection(before, final)
+        c.collection_call.side_effect = [
+            before, RuntimeError('Fresh army state is required for resource balancing'), final,
+        ]
+        result = c.collection_balance(lambda: False)
+        self.assertEqual(result['balance']['effective'][3], 50000)
+        self.assertEqual(c.refresh_heroes.call_count, 2)
+        c.query_collection.assert_called_once_with(10)
+
+    def test_unconfirmed_final_armies_are_labeled_without_a_third_attempt(self):
+        """Distinguish a structurally unconfirmed army from a stale final snapshot."""
+        before = snapshot()
+        unknown = RuntimeError('Army state is unconfirmed for resource balancing')
+        c = self.connection(before, before)
+        c.collection_call.side_effect = [before, unknown, unknown]
+        with self.assertRaises(CollectionBalanceUnavailable) as error:
+            c.collection_balance(lambda: False)
+        self.assertEqual((error.exception.stage, error.exception.reason), ('final_snapshot', 'army_unconfirmed'))
+        c.refresh_heroes.assert_called_once()
+        self.assertEqual(c.collection_call.call_count, 3)
 
 
 class NativeBalanceTests(unittest.TestCase):

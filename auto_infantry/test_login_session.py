@@ -62,6 +62,21 @@ class LoginLifecycleTests(unittest.TestCase):
             self.worker.start.assert_called_once()
             self.session.accounts.login.assert_not_called()
 
+    def test_secondary_saved_profiles_are_published_when_game_connection_fails(self):
+        """Restarting the secondary tab can show its disk records before a game bridge is available."""
+        profiles = [{'name': '测试角色', 'status': '已保存，切换时验证'}]
+        self.session.store.list.return_value = profiles
+        with (patch('login_session.INSTANCE_DIRECTORY', Path('test-secondary')),
+              patch('login_session.adb', return_value=Mock(stdout='')),
+              patch('login_session.ensure_server') as ensure,
+              patch('login_session.Worker') as worker):
+            self.session._replace('connect', 0, self.cancel, None, None)
+        events = list(self.events.queue)
+        self.assertEqual(events[0]['profiles'], profiles)
+        self.assertTrue(any('请在第二台雷电打开游戏' in event.get('status', '') for event in events))
+        ensure.assert_not_called()
+        worker.assert_not_called()
+
     def test_success_closes_old_owner_and_uses_one_qr_before_new_default_off_worker(self):
         """A successful scan cannot resume old automation, heroes, map caches or scheduled hunting."""
         previous = Mock()

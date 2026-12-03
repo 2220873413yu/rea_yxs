@@ -14,12 +14,12 @@ import frida
 from collection_balance import resource_balance
 from units import UNIT_NAMES, checked_units
 from hero_preferences import checked_heroes
-from game_log import GameResponseLog, ResourceMissing, BeaconCapacityUnavailable
+from game_log import GameResponseLog, ResourceMissing, BeaconCapacityUnavailable, HuntQueryRejected, HuntQueryReplies
 from account_lock import acquire_role, ensure_account_available, release_role
 from account_store import profile_key
 from player_profile_cache import PlayerProfileCache
 from fast_recovery import FastRecovery
-from collection import CollectionReplan
+from collection import CollectionBalanceUnavailable, CollectionReplan
 from monster import HuntReplan
 from region_conflict import RegionConflict,RegionRestoreConflict
 from hunt_reconnect import SessionUnsent, SessionAccepted, connection_lost, fence_rejected
@@ -28,6 +28,29 @@ from instance_config import DEVICE, SECONDARY
 
 ROOT = Path(__file__).resolve().parent
 SUPPORTED_GAME_BUILDS = {'431000017': '4.31.0', '501000073': '5.1.0'}
+BALANCE_STATE_ERRORS = {
+    'Fresh army state is required for resource balancing': 'stale_snapshot',
+    'Army state is unconfirmed for resource balancing': 'army_unconfirmed',
+}
+COLLECTION_SCHEDULE_FLAGS = re.compile(
+    r'Fresh army state is required for collection scheduling \[fresh=(true|false) army_known=(true|false)\]')
+
+
+def read_collection_schedule(connection, stage, *, request_sent=False):
+    """Record the failed snapshot flags and call stage, then preserve the existing stop behavior."""
+    try:
+        return connection.collection_call('collect_schedule')
+    except Exception as error:
+        match = COLLECTION_SCHEDULE_FLAGS.search(str(error))
+        publish = getattr(connection, 'on_collection_schedule_failure', None)
+        if match and publish is not None:
+            try:
+                publish(action='collection_schedule_failed', stage=stage, request_sent=request_sent,
+                        fresh=match[1] == 'true', army_known=match[2] == 'true', max_age_ms=15000)
+            except OSError:
+                # A log write failure must not replace the original collection failure.
+                pass
+        raise
 
 
 class GameVersionError(RuntimeError):
@@ -76,6 +99,7 @@ class Connection:
         self.report_generation = 0
         self.city_repair_installed = False
         self.response_log = None
+        self.on_collection_schedule_failure = None
         self.league_query_installed = False
         self.map_index_installed = False
         self.profile_cache = PlayerProfileCache()
@@ -403,23 +427,35 @@ class Connection:
                 'collect_push_status', 'collect_schedule', 'collect_region_plan', 'collect_region_read',
                 'collect_balance_state'} else result
 
+    def _read_collection_balance(self, cancelled, stage):
+        """Refresh once for a missing or stale snapshot and label an unresolved read by stage."""
+        roster = None
+        for attempt in (1, 2):
+            if cancelled():
+                raise InterruptedError('采集已关闭，停止分配')
+            try:
+                return self.collection_call('collect_balance_state'), roster
+            except Exception as error:
+                reason = next((kind for message, kind in BALANCE_STATE_ERRORS.items()
+                               if message in str(error)), None)
+                if reason is None or connection_lost(error):
+                    raise
+                if attempt == 2:
+                    raise CollectionBalanceUnavailable(stage, reason) from error
+            if cancelled():
+                raise InterruptedError('采集已关闭，停止分配')
+            try:
+                roster = self.refresh_heroes()
+            except (TimeoutError, subprocess.TimeoutExpired) as error:
+                raise CollectionBalanceUnavailable(stage, reason) from error
+
     def collection_balance(self, cancelled):
         """Estimate existing ordinary trips once per decision, then reconcile stock and armies after the reads.
 
         The existing resource query supplies each resident's server maximum or a marching hero's
         target-specific load. All spending gates stay unchanged; this method owns no timer.
         """
-        if cancelled():
-            raise InterruptedError('采集已关闭，停止收益查询')
-        roster = None
-        try:
-            snapshot = self.collection_call('collect_balance_state')
-        except Exception as error:
-            if 'Fresh army state is required for resource balancing' not in str(error) or cancelled():
-                raise
-            # Slow region/barrack reads can expire the pre-planning snapshot; refresh this read once only.
-            roster = self.refresh_heroes()
-            snapshot = self.collection_call('collect_balance_state')
+        snapshot, roster = self._read_collection_balance(cancelled, 'initial_snapshot')
         metrics = {}
         queried = False
         for army in snapshot['armies']:
@@ -436,9 +472,12 @@ class Connection:
         if cancelled():
             raise InterruptedError('采集已关闭，停止分配')
         if queried:
-            roster = self.refresh_heroes()
-        snapshot = self.collection_call('collect_balance_state')
-        return {'balance': resource_balance(snapshot, metrics), 'roster': roster}
+            try:
+                roster = self.refresh_heroes()
+            except (TimeoutError, subprocess.TimeoutExpired) as error:
+                raise CollectionBalanceUnavailable('final_snapshot', 'army_unconfirmed') from error
+        snapshot, refreshed = self._read_collection_balance(cancelled, 'final_snapshot')
+        return {'balance': resource_balance(snapshot, metrics), 'roster': refreshed if refreshed is not None else roster}
 
     def collection_push_sequence(self):
         """Read the passive own-army notification marker locally; this sends no game-server request."""
@@ -566,19 +605,44 @@ class Connection:
             # The hero refresh can outlive target freshness: require another exact-target reply too.
 
     def _query_monster_once(self, target_id, timeout):
-        """Await one exact target's new detail/candidate replies and always release popup suppression."""
+        """Await exact native replies, using wire receipts for refusals the native observers omit."""
         before = self.hunt_call('hunt_status')
+        replies = HuntQueryReplies(target_id) if self.response_log is not None else None
+        if replies is not None:
+            try:
+                self.response_log.drain()
+            except (OSError, subprocess.SubprocessError, ValueError, AssertionError):
+                replies = None
         try:
             self.hunt_call('hunt_query', (target_id,))
             deadline = time.monotonic() + timeout
+            wire_due = time.monotonic() + .25
             while time.monotonic() < deadline:
                 state = self.hunt_call('hunt_status')
-                if (state['target_id'] == target_id and state['ready'] and
-                        state['detail_seq'] > before['detail_seq'] and state['available_seq'] > before['available_seq']):
-                    if state['detail_ret'] != 0 or state['available_ret'] != 0:
-                        raise RuntimeError(f"野怪查询失败：{state['detail_ret']} / {state['available_ret']}")
-                    return self.hunt_call('hunt_metrics')
+                if state['target_id'] == target_id:
+                    detail_new = state['detail_seq'] > before['detail_seq']
+                    heroes_new = state['available_seq'] > before['available_seq']
+                    if detail_new and state['detail_ret'] == -1:
+                        raise HuntQueryRejected(target_id, 'detail', -1)
+                    if heroes_new and state['available_ret'] == -1:
+                        raise HuntQueryRejected(target_id, 'heroes', -1)
+                    if state['ready'] and detail_new and heroes_new:
+                        if state['detail_ret'] != 0 or state['available_ret'] != 0:
+                            raise RuntimeError(f"野怪查询失败：{state['detail_ret']} / {state['available_ret']}")
+                        return self.hunt_call('hunt_metrics')
+                now = time.monotonic()
+                if replies is not None and now >= wire_due:
+                    try:
+                        replies.check(self.response_log.drain())
+                    except (OSError, subprocess.SubprocessError, ValueError, AssertionError):
+                        replies = None
+                    wire_due = now + .5
                 time.sleep(.1)
+            if replies is not None:
+                try:
+                    replies.check(self.response_log.drain())
+                except (OSError, subprocess.SubprocessError, ValueError, AssertionError):
+                    pass
             raise TimeoutError('野怪详情或可用英雄查询超时，未派出')
         finally:
             self.hunt_call('hunt_cancel_query')
@@ -906,7 +970,7 @@ class Connection:
         receipt = self.response_log.wait_collection(hero_id, target['target_id'])
         try:
             roster = self.refresh_heroes()
-            schedule = self.collection_call('collect_schedule')
+            schedule = read_collection_schedule(self, 'after_departure_receipt', request_sent=True)
         except Exception as error:
             if connection_lost(error):
                 raise SessionAccepted(error, receipt) from error
