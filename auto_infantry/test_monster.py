@@ -125,6 +125,18 @@ class MonsterServiceTests(unittest.TestCase):
         """Advance the production state machine with a deterministic monotonic clock."""
         with patch('monster_service.time.monotonic',return_value=at):self.service.tick(self.c)
 
+    def test_empty_order_skips_only_the_rejected_target(self):
+        """After verified dismissal, keep hunting and exclude the target until the next search reset."""
+        from monster import MarchOrderEmpty
+        self.service.switch(True, HuntOptions(20, True))
+        self.c.dispatch_hunt.side_effect = MarchOrderEmpty()
+        self.tick(100)
+        self.assertFalse(self.service.uncertain)
+        self.assertTrue(self.service.enabled)
+        self.assertIn(1, self.service.query_rejected)
+        self.tick(102)
+        self.c.dispatch_hunt.assert_called_once()
+
     def test_one_departure_arrival_skip_once_and_return(self):
         """An in-flight army prevents another send; successful skip waits for confirmed return."""
         self.tick(100);self.c.dispatch_hunt.assert_called_once()

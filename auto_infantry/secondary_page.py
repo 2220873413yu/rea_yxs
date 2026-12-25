@@ -235,6 +235,7 @@ class SecondaryPage(ttk.Frame):
         self.heroes.reference_text.set('等待当前角色的采集属性…')
         self.heroes.stock.set('五分钟英雄恢复加速：待读取')
         self.hunt.radius.set(20)
+        self.hunt.use_march_order.set(False)
         self.hunt.team.set('队伍：未派出')
         self.hunt.capacity.set('出征额度：待读取')
         self.hunt.status.set('自动打野关闭。')
@@ -355,7 +356,7 @@ class SecondaryPage(ttk.Frame):
             elif name == 'hero_enabled':
                 options.update(heroes=self.heroes.selected(), mode=self.heroes.recovery_mode())
             elif name == 'hunt_enabled' and enabled:
-                options['radius'] = self.hunt.options().radius
+                options.update(asdict(self.hunt.options()))
             elif name == 'beacon_enabled':
                 options['kinds'] = self.beacon.selected_types()
             self.action(name, enabled=enabled, **options)
@@ -389,6 +390,8 @@ class SecondaryPage(ttk.Frame):
             return
         for name in self.switches.keys() & event.keys():
             self.switches[name].set(event[name])
+        if 'hunt_use_march_order' in event:
+            self.hunt.use_march_order.set(event['hunt_use_march_order'])
         if 'login_busy' in event:
             self.busy = event['login_busy']
         if event.get('frida_needed'):
@@ -451,7 +454,7 @@ class SecondaryPage(ttk.Frame):
             self.collection.apply_balance(balance)
         if 'hunt_auto_start_epoch' in event and not self.switches['hunt_enabled'].get():
             try:
-                self.action('hunt_auto_start', hunt_epoch=event['hunt_auto_start_epoch'], radius=self.hunt.options().radius)
+                self.action('hunt_auto_start', hunt_epoch=event['hunt_auto_start_epoch'], **asdict(self.hunt.options()))
             except (ValueError, tk.TclError) as error:
                 self.hunt.status.set(str(error))
         if 'hunt_auto_next_ms' in event:

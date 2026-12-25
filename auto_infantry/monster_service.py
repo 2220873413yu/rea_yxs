@@ -4,7 +4,8 @@ from contextlib import nullcontext
 
 from collection_wakeup import CollectionWakeup
 from game_log import HuntQueryRejected
-from monster import HuntOptions, HuntReplan, default_formation, ordered_targets, ring_for
+from monster import HuntOptions, HuntReplan, MarchOrderEmpty, default_formation, ordered_targets, ring_for
+from hunt_prompt import tap_prompt
 from monster_discovery import MonsterDiscovery
 from monster_refresh import MonsterRefresh
 from region_conflict import RegionConflict,RegionRestoreConflict
@@ -140,7 +141,8 @@ class MonsterService:
                     self.owner.closing.is_set() or self.auto_suspended or
                     self.owner.connection is None or self.automatic_start_blocked()):
                 return False
-            self.switch(True, self.restored_schedule_options or options)
+            restored = self.restored_schedule_options
+            self.switch(True, HuntOptions(restored.radius, options.use_march_order) if restored else options)
             self.refresh.pending = True
             self.owner.publish(hunt_enabled=True, action='hunt_auto_start', radius=self.options.radius,
                                hunt_status='已按地图刷新时刻自动开启打野，正在确认服务器队伍与实际目标')
@@ -385,7 +387,8 @@ class MonsterService:
             self.owner.allow_scheduled_hunt = plan['scheduled']
             self.publish('同账号、同区服、同地图已核对部队，已恢复本轮打野' if self.enabled else
                          '同账号、同区服、同地图已核对部队，已恢复原打野刷新计划',
-                         hunt_enabled=self.enabled, action='hunt_reconnect_resumed')
+                         hunt_enabled=self.enabled, hunt_use_march_order=self.options.use_march_order and self.enabled,
+                         action='hunt_reconnect_resumed')
             self.publish_snapshot(schedule)
 
     def attack_with_region_recheck(self,connection,candidate,schedule,epoch,generation):
@@ -409,7 +412,24 @@ class MonsterService:
         """Requery a catalog target, reset the read-failure streak, and preserve guarded departure receipts."""
         if not self.alive(epoch):
             return
-        metrics = connection.query_monster(candidate['target_id'])
+        def handle_order(prompt, ret):
+            """Check the run immediately before one native confirmation or zero-stock dismissal."""
+            with self.owner.guard:
+                if not self.alive(epoch) or not self.options.use_march_order:
+                    raise InterruptedError('打野已关闭，取消疾行令操作')
+                tap_prompt(prompt)
+                self.owner.publish(action='hunt_order_confirm' if prompt['stock'] else 'hunt_order_empty',
+                                   x=candidate['x'], y=candidate['y'], stock_before=prompt['stock'], ret=ret)
+
+        try:
+            if self.options.use_march_order:
+                metrics = connection.query_monster(candidate['target_id'], order_action=handle_order,
+                                                   candidate=candidate, generation=generation)
+            else:
+                metrics = connection.query_monster(candidate['target_id'])
+        except MarchOrderEmpty:
+            self.skip_empty_order(candidate, epoch)
+            return
         t = metrics['target']
         with self.owner.guard:
             if not self.alive(epoch):
@@ -430,7 +450,15 @@ class MonsterService:
                 return
             self.uncertain = True
         try:
-            receipt, after = connection.dispatch_hunt(t, plan, self.options.radius, generation)
+            if self.options.use_march_order:
+                receipt, after = connection.dispatch_hunt(t, plan, self.options.radius, generation, handle_order)
+            else:
+                receipt, after = connection.dispatch_hunt(t, plan, self.options.radius, generation)
+        except MarchOrderEmpty:
+            with self.owner.guard:
+                self.uncertain = False
+            self.skip_empty_order(candidate, epoch)
+            return
         except (HuntReplan, SessionUnsent):
             # Only a typed native pre-send result can clear the action latch; RPC/receipt failures cannot.
             with self.owner.guard:self.uncertain = False
@@ -455,6 +483,14 @@ class MonsterService:
                 self.due = 0
             self.owner.publish(hero_roster=after, action='hunt_dispatch', receipt=receipt)
             self.publish(f"已确认{plan['name']}＋{plan['followers']}名小兵出征（{t['x']},{t['y']}），继续核对剩余额度")
+
+    def skip_empty_order(self, candidate, epoch):
+        """Exclude the dismissed target for this search while keeping ordinary monsters eligible."""
+        with self.owner.guard:
+            if self.alive(epoch):
+                self.query_rejected.add(candidate['target_id'])
+                self.wakeup.pending = True
+                self.publish(f"疾行令不足，跳过（{candidate['x']},{candidate['y']}），继续查找其他野怪")
 
     def reject_plan(self, target, metrics, ring, schedule):
         """Exclude a proven weak coordinate or defer a temporary blocker, then continue other targets and regions."""

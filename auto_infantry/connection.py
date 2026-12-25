@@ -20,7 +20,9 @@ from account_store import profile_key
 from player_profile_cache import PlayerProfileCache
 from fast_recovery import FastRecovery
 from collection import CollectionBalanceUnavailable, CollectionReplan
-from monster import HuntReplan
+from monster import HuntReplan, MarchOrderEmpty
+from game_log import HuntRejected
+import hunt_prompt
 from region_conflict import RegionConflict,RegionRestoreConflict
 from hunt_reconnect import SessionUnsent, SessionAccepted, connection_lost, fence_rejected
 from bootstrap import ADB, adb, ensure_client_version, root_command, verify_device
@@ -500,14 +502,14 @@ class Connection:
         readable = {'hunt_candidates', 'hunt_schedule', 'hunt_watch', 'hunt_status', 'hunt_metrics',
                     'hunt_scan_plan', 'hunt_region_state', 'hunt_region_read', 'hunt_refresh_clock'}
         operations = readable | {'hunt_query', 'hunt_cancel_query', 'hunt_dispatch', 'hunt_ack', 'hunt_resume', 'hunt_release',
-                                 'hunt_skip', 'hunt_region_query'}
+                                 'hunt_skip', 'hunt_region_query', 'hunt_order_check', 'hunt_order_prepare'}
         if operation not in operations or any(type(v) is not int or not 0 <= v <= 100000000 for v in arguments):
             raise ValueError('Invalid hunting operation or arguments')
         source = 'return REA_AUTO_INFANTRY.' + operation + '(' + ','.join(map(str, arguments)) + ')'
         for attempt in range(2):
             try:
                 with self.lock:
-                    gated = operation in {'hunt_dispatch', 'hunt_skip'} or (operation == 'hunt_region_query' and generation is not None)
+                    gated = operation in {'hunt_dispatch', 'hunt_skip', 'hunt_order_check', 'hunt_order_prepare'} or (operation == 'hunt_region_query' and generation is not None)
                     value = self.script.exports_sync.query(source, 'hunt' if gated else False,
                                                            hero_id, generation)
                 return json.loads(value) if operation in readable else value
@@ -598,10 +600,16 @@ class Connection:
             with self._hunt_region_scope(target['logic_x'], target['logic_y'], generation):
                 yield
 
-    def query_monster(self, target_id, timeout=6):
-        """Refresh expired eligibility once during this target check, never treating stale reads as busy heroes."""
+    def query_monster(self, target_id, timeout=6, *, order_action=None, candidate=None, generation=None):
+        """Refresh stale reads once. A confirmed territory prompt owns exactly one query and departure."""
         for attempt in range(2):
-            metrics = self._query_monster_once(target_id, timeout)
+            before = hunt_prompt.capture_frame() if order_action else None
+            try:
+                metrics = self._query_monster_once(target_id, timeout)
+            except HuntQueryRejected as rejection:
+                if rejection.ret != 6011 or not order_action:
+                    raise
+                return self._confirm_query_order(candidate, before, generation, order_action, timeout)
             own_fresh = metrics['own_state_fresh']
             if own_fresh and metrics['target']['fresh']:
                 return metrics
@@ -610,6 +618,42 @@ class Connection:
             if not own_fresh:
                 self.refresh_heroes()
             # The hero refresh can outlive target freshness: require another exact-target reply too.
+
+    def _confirm_query_order(self, candidate, before, generation, order_action, timeout):
+        """Wait for the game's own follow-up after one 6011 confirmation, without resending the hero query."""
+        target_id = candidate['target_id']
+        prompt = hunt_prompt.new_prompt(before)
+        if prompt is None:
+            raise RuntimeError('英雄查询返回 6011，未识别到疾行令提示')
+        self.refresh_heroes()
+        previous = self.hunt_call('hunt_status')
+        self.hunt_call('hunt_order_prepare', (target_id, candidate['x'], candidate['y']), generation)
+        try:
+            if any(r['tag'].startswith(('s_11010_', 's_11012_')) for r in self.response_log.drain()):
+                raise RuntimeError('疾行令提示期间有其他出征或选将操作')
+            order_action(prompt, 6011)
+            if prompt['stock'] == 0:
+                time.sleep(.3)
+                if hunt_prompt.read_prompt(hunt_prompt.capture_frame()) is not None:
+                    raise RuntimeError('疾行令提示仍在，请手动核对')
+                raise MarchOrderEmpty('疾行令不足')
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                state = self.hunt_call('hunt_status')
+                if (state['target_id'] == target_id and state['ready'] and
+                        state['detail_seq'] > previous['detail_seq'] and
+                        state['available_seq'] > previous['available_seq']):
+                    if state['detail_ret'] or state['available_ret']:
+                        raise RuntimeError('疾行令确认后查询失败，未重复确认')
+                    metrics = self.hunt_call('hunt_metrics')
+                    if not metrics['own_state_fresh'] or not metrics['target']['fresh']:
+                        raise RuntimeError('疾行令确认后数据过期，未派出')
+                    metrics['target']['march_order_confirmed'] = True
+                    return metrics
+                time.sleep(.1)
+            raise TimeoutError('疾行令确认后未收到新的英雄列表，未重复确认')
+        finally:
+            self.hunt_call('hunt_cancel_query')
 
     def _query_monster_once(self, target_id, timeout):
         """Await exact native replies, using wire receipts for refusals the native observers omit."""
@@ -633,7 +677,7 @@ class Connection:
                         raise HuntQueryRejected(target_id, 'detail', -1)
                     if heroes_new and state['available_ret'] == -1:
                         raise HuntQueryRejected(target_id, 'heroes', -1)
-                    if state['ready'] and detail_new and heroes_new:
+                    if state['ready'] and detail_new and heroes_new and state['available_ret'] != 6011:
                         if state['detail_ret'] != 0 or state['available_ret'] != 0:
                             raise RuntimeError(f"野怪查询失败：{state['detail_ret']} / {state['available_ret']}")
                         return self.hunt_call('hunt_metrics')
@@ -654,22 +698,48 @@ class Connection:
         finally:
             self.hunt_call('hunt_cancel_query')
 
-    def dispatch_hunt(self, target, formation, radius, generation):
-        """Send one guarded formation, match its server receipt, and bind the confirmed army for later skip."""
+    def dispatch_hunt(self, target, formation, radius, generation, order_action=None):
+        """Bind a confirmed army, allowing one opt-in game prompt only after an attributed rejection."""
         if self.response_log is None:
             self.response_log = GameResponseLog(ADB)
+        confirmed = target.get('march_order_confirmed') is True
+        before = hunt_prompt.capture_frame() if order_action is not None and not confirmed else None
         self.response_log.drain()
         hero_id, target_id = formation['hero_id'], target['target_id']
         try:
             outcome=self.hunt_call('hunt_dispatch', (target_id, hero_id, formation['soldier_id'], formation['followers'],
-                                            target['detail_seq'], target['available_seq'], radius, target['x'], target['y']),
+                                            target['detail_seq'], target['available_seq'], radius, target['x'], target['y'], int(confirmed)),
                            generation, hero_id)
         except Exception as error:
             if fence_rejected(error):raise SessionUnsent(str(error)) from error
             raise
         if outcome in ('hunt_replan:hero','hunt_replan:stale','hunt_replan:action'):
+            if confirmed:
+                raise RuntimeError('疾行令确认后出征条件变化，已取消本次派队')
             raise HuntReplan('打野英雄或资料已变化，原生确认尚未发送出征请求')
-        receipt = self.response_log.wait_hunt(hero_id, target_id)
+        try:
+            receipt = self.response_log.wait_hunt(hero_id, target_id)
+        except HuntRejected as rejection:
+            if before is None:
+                raise
+            prompt = hunt_prompt.new_prompt(before)
+            if prompt is None:
+                raise
+            self.hunt_call('hunt_order_check', (target_id, hero_id, 0), generation, hero_id)
+            if any(r['tag'].startswith(('s_11010_', 'r_11010_')) for r in self.response_log.drain()):
+                raise RuntimeError('弹窗期间有其他出征操作，未使用疾行令')
+            order_action(prompt, rejection.ret)
+            if prompt['stock'] == 0:
+                time.sleep(.3)
+                if hunt_prompt.read_prompt(hunt_prompt.capture_frame()) is not None:
+                    raise RuntimeError('疾行令提示仍在，请手动核对')
+                self.hunt_call('hunt_order_check', (target_id, hero_id, 1), generation, hero_id)
+                raise MarchOrderEmpty('疾行令不足') from rejection
+            # Only the native confirmation may send the follow-up. Never replay the formation here.
+            receipt = self.response_log.wait_hunt(hero_id, target_id)
+            confirmed = True
+        if confirmed:
+            receipt = dict(receipt, march_order_confirmed=True)
         try:
             roster = self.refresh_heroes()
             self.hunt_call('hunt_ack', (target_id, hero_id, receipt['army_id']))

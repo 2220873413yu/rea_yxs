@@ -35,7 +35,7 @@ def run_action(worker, command):
             worker.set_recovery_mode(command['mode'])
         worker.switch_hero(enabled, tuple(command['heroes']))
     elif name == 'hunt_enabled':
-        worker.switch_hunt(enabled, HuntOptions(command['radius']) if enabled else None)
+        worker.switch_hunt(enabled, HuntOptions(command['radius'], command.get('use_march_order', False)) if enabled else None)
     elif name == 'league_enabled':
         worker.league.switch(enabled)
     elif name == 'beacon_enabled':
@@ -43,7 +43,7 @@ def run_action(worker, command):
     elif name == 'report_enabled':
         worker.report.switch(enabled)
     elif name == 'hunt_auto_start':
-        worker.hunt.start_on_refresh(command['hunt_epoch'], HuntOptions(command['radius']))
+        worker.hunt.start_on_refresh(command['hunt_epoch'], HuntOptions(command['radius'], command.get('use_march_order', False)))
     else:
         checks = {
             'collect_check': worker.collection.request_check,

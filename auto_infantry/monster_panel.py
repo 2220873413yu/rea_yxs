@@ -13,6 +13,7 @@ class MonsterPanel(ttk.LabelFrame):
         super().__init__(parent, text='自动打野（按服务器额度补队）', padding=8)
         self.enabled = enabled
         self.radius = tk.IntVar(value=20)
+        self.use_march_order = tk.BooleanVar(value=False)
         self.status = tk.StringVar(value='当前打野关闭；到地图刷新时刻会自动开启，不为打野使用恢复道具。')
         self.auto_hint = tk.StringVar(value='手动取消勾选只暂停到下一刷新时刻；关闭助手可停止定时开启。')
         self.team = tk.StringVar(value='队伍：未派出')
@@ -24,6 +25,8 @@ class MonsterPanel(ttk.LabelFrame):
         ttk.Label(row, text='距主城最大范围（格）').pack(side='left', padx=(20, 6))
         self.range_box = ttk.Spinbox(row, from_=1, to=MAX_HUNT_RADIUS, width=5, textvariable=self.radius)
         self.range_box.pack(side='left')
+        self.march_toggle = ttk.Checkbutton(row, text='自动使用疾行令（每次 1 个）', variable=self.use_march_order)
+        self.march_toggle.pack(side='left', padx=16)
         self.check = ttk.Button(row, text='立即检查', command=on_check, state='disabled')
         self.check.pack(side='right')
         ttk.Label(self, text='从近到远查询区域并独立记录；满队暂停查询，仅有视野、空闲且胜券在握才按默认编队出征，到达后自动跳过战斗。',
@@ -45,12 +48,13 @@ class MonsterPanel(ttk.LabelFrame):
 
     def options(self):
         """Validate the visible radius for this run; an invalid entry never enables departures."""
-        return HuntOptions(self.radius.get())
+        return HuntOptions(self.radius.get(), self.use_march_order.get())
 
     def update_controls(self, ready):
         """Freeze the active scope while leaving the master stop immediately accessible."""
         self.toggle.state(['!disabled'] if ready else ['disabled'])
         self.range_box.state(['disabled'] if self.enabled.get() else ['!disabled'])
+        self.march_toggle.state(['!disabled'] if ready and not self.enabled.get() else ['disabled'])
         self.check.state(['!disabled'] if ready and self.enabled.get() else ['disabled'])
 
     def apply_team(self, row):

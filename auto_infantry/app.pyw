@@ -306,6 +306,7 @@ class App:
         self.beacon_panel.status.set('自动烽火台关闭。')
         self.monster_panel.tree.delete(*self.monster_panel.tree.get_children())
         self.monster_panel.team.set('队伍：未派出')
+        self.monster_panel.use_march_order.set(False)
         self.monster_panel.capacity.set('出征额度：待读取；本轮忽略：0个坐标')
         self.monster_panel.status.set('自动打野关闭。')
         self.monster_panel.auto_hint.set('本账号尚未手动开启打野，刷新时刻自动开启暂不启用。')
@@ -891,6 +892,8 @@ class App:
                     self.collect_enabled.set(event['collect_enabled'])
                 if 'hunt_enabled' in event:
                     self.hunt_enabled.set(bool(event['hunt_enabled']))
+                if 'hunt_use_march_order' in event:
+                    self.monster_panel.use_march_order.set(event['hunt_use_march_order'])
                 if event.get('league_enabled') is False:
                     self.league_enabled.set(False)
                 if 'league_status' in event:

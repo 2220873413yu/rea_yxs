@@ -12,11 +12,18 @@ class HuntReplan(RuntimeError):
 class HuntOptions:
     """Bound one run to loaded ordinary monsters within a user-visible distance from home."""
     radius: int = 20
+    use_march_order: bool = False
 
     def __post_init__(self):
         """Validate the helper's configurable radius; the upper bound is not a server-provided game limit."""
         if type(self.radius) is not int or not 1 <= self.radius <= MAX_HUNT_RADIUS:
             raise ValueError(f'打野最大范围须为1～{MAX_HUNT_RADIUS}格')
+        if type(self.use_march_order) is not bool:
+            raise ValueError('疾行令选项无效')
+
+
+class MarchOrderEmpty(RuntimeError):
+    """The departure was rejected and its zero-stock prompt was dismissed."""
 
 
 def ordered_targets(rows, radius, completed, ignored=(), reserved=()):

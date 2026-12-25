@@ -19,6 +19,7 @@ local detailAt,availableAt=-1e15,-1e15
 local wantDetail,wantAvailable,suppressState,suppressDetail=false,false,false,false
 local active,skipSent={},{}
 local submitted
+local orderTarget
 local pushSeq=0
 local pushedStages={}
 local mainRaw,sceneRaw,stateRaw
@@ -285,10 +286,24 @@ end
 function api.hunt_query(id)
  world();assert(id>0 and id==math.floor(id),'Invalid monster ID')
  methods('SLGChooseHeroScene');methods('SLGChooseHeroArmyInfo');methods('SLGChooseHeroItem')
- target=id;detail=nil;available=nil;wantDetail=true;wantAvailable=true;suppressDetail=false;suppressState=false
+ target=id;orderTarget=nil;detail=nil;available=nil;wantDetail=true;wantAvailable=true;suppressDetail=false;suppressState=false
  ctrl.sendTSLGGetMonsterDetailReq(id)
  ctrl.sendTSLGGetAvailHeroListReq(id,3,0,0)
  return 'hunt_query_sent'
+end
+
+-- Recheck the pending monster before the game's confirmation requests its own new hero list.
+function api.hunt_order_prepare(id,x,y)
+ world()
+ assert(not submitted and not orderTarget and target==id and detail and detail[1]==0 and detail[2]==id,
+        'Hunt order target changed')
+ local pos=CSLTypes.SLGMapUtils.logicToDisplay(detail[6])
+ assert(pos[1]==x and pos[2]==y and visible(detail[6]) and idle(detail[6]),'Hunt order location changed')
+ assert(not available or available[1]==6011,'Hero query already completed')
+ orderTarget=id
+ available=nil;wantAvailable=true;wantDetail=true;detail=nil
+ ctrl.sendTSLGGetMonsterDetailReq(id)
+ return 'order_prepared'
 end
 
 -- Release outstanding popup suppression after a timeout or cancelled read; do not touch game state.
@@ -423,7 +438,7 @@ function api.hunt_metrics()
 end
 
 -- Submit native defaults only inside the validated scope, with capacity, strength and reservation guards.
-function api.hunt_dispatch(id,heroId,soldierId,n,expectedDetail,expectedAvailable,radius,x,y)
+function api.hunt_dispatch(id,heroId,soldierId,n,expectedDetail,expectedAvailable,radius,x,y,confirmedOrder)
  world();radius=checkedRadius(radius);assert(not submitted,'A hunting departure is already uncertain')
  for _,a in pairs(active) do assert(a.hero_id~=heroId and a.target_id~=id,'Hunt hero or target is already reserved') end
  api.hunt_metrics()
@@ -462,11 +477,25 @@ function api.hunt_dispatch(id,heroId,soldierId,n,expectedDetail,expectedAvailabl
  local tn,tripType=debug.getupvalue(fn,1);local an,armyType=debug.getupvalue(fn,2)
  assert(tn=='T_TSLGStartArmyTripReq' and an=='T_TMakeArmyReq','Native trip schema changed')
  local army=CSLNew(armyType);army[1]=heroId;army[2]=formation.soldiers
- local req=CSLNew(tripType);req[1]=army;req[2]=3;req[3]=available[5];req[4]=id;req[5]=0;req[6]=nil;req[7]=0
+ -- Only a matching native confirmation may carry iNeedForceTrip into this one departure.
+ local force=available[11] or 0
+ assert((force==0 and confirmedOrder~=1) or (force==1 and confirmedOrder==1 and orderTarget==id),
+        'March order confirmation changed')
+ local req=CSLNew(tripType);req[1]=army;req[2]=3;req[3]=available[5];req[4]=id;req[5]=0;req[6]=nil;req[7]=force
+ orderTarget=nil
  submitted={hero_id=heroId,target_id=id}
  detail=nil;available=nil
  ctrl.sendTSLGStartArmyTripReq(req)
  return 'hunt_departure_submitted'
+end
+
+-- Check the exact pending departure before a prompt action. Release only after a rejected trip was dismissed.
+function api.hunt_order_check(id,heroId,dismissed)
+ world()
+ assert(submitted and submitted.target_id==id and submitted.hero_id==heroId,'Hunt prompt ownership changed')
+ assert(not main:getMyArmyInfoByHeroGroupId(heroId),'Hero already deployed')
+ if dismissed==1 then submitted=nil end
+ return 'hunt_order_checked'
 end
 
 -- Bind an attributed successful server army ID; an uncertain submission remains blocked until reconnect.

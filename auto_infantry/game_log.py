@@ -67,9 +67,10 @@ class HuntQueryReplies:
         self.target_id = target_id
         self.sent = {}
         self.rejected = set()
+        self.order_required = False
 
     def check(self, records):
-        """Collect -1 replies and reject ambiguous same-target requests within this capture."""
+        """Attribute a territory prompt only to a single matching ordinary hero query."""
         for record in records:
             match = re.match(r'^([sr])_(11007|11012)_', record['tag'])
             if not match:
@@ -82,11 +83,15 @@ class HuntQueryReplies:
                 continue
             if direction == 's':
                 self.sent[code] = self.sent.get(code, 0) + 1
+            elif aim_required and self.sent.get(code) == 1 and fields.get(0) == 6011:
+                self.order_required = True
             elif self.sent.get(code) == 1 and fields.get(0) == -1:
                 self.rejected.add(code)
         for code, query in (('11007', 'detail'), ('11012', 'heroes')):
             if code in self.rejected and self.sent.get(code) == 1:
                 raise HuntQueryRejected(self.target_id, query, -1)
+        if self.order_required and self.sent.get('11012') == 1:
+            raise HuntQueryRejected(self.target_id, 'heroes', 6011)
 
 
 class BeaconRejected(RuntimeError):

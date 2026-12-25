@@ -74,10 +74,11 @@ ctrl.sendTSLGGetMonsterDetailReq=function(target)
  main:notifyUpdateData(-9956,{0,target})
 end
 ctrl.sendTSLGGetAvailHeroListReq=function(target,aim)
+ if Game.waitForOrder then return end
  local h={[1]={[1]={[3]=Game.currentHero or 303},[2]=Game.state,[3]=Game.finish},[2]=list({{411,Game.followerStock}}),
  [3]=6,[4]=Game.base,[7]=Game.per}
  Game.candidate=h
- notifier:notifyUpdateData(1060,{0,target,aim,list({h}),{101+target-2792,59,0},0})
+ notifier:notifyUpdateData(1060,{0,target,aim,list({h}),{101+target-2792,59,0},0,[11]=Game.forceTrip or 0})
  main:notifyStateChange(-9991)
 end
 local tripFn=function() end;local soldierInit=package.loaded.SLGChosenSoldier.__instanceDict.initialize
@@ -220,6 +221,31 @@ class MonsterLuaTests(unittest.TestCase):
         """Exercise the production main-thread final guard without allowing a real network request."""
         ok,result=self.lua.execute(f'return pcall(REA_AUTO_INFANTRY.hunt_dispatch,{target_id},{hero_id},411,{n},{seq},{seq},20,{101+target_id-2792},191)')
         return ok and result=='hunt_departure_submitted',result
+
+    def test_native_order_is_bound_to_the_confirmed_query(self):
+        """The game's order flag reaches exactly one matched departure, never a regular trip."""
+        self.prepare('Game.waitForOrder=true')
+        self.lua.execute('REA_AUTO_INFANTRY.hunt_cancel_query();REA_AUTO_INFANTRY.hunt_order_prepare(2792,101,191)')
+        self.lua.execute('Game.waitForOrder=false;Game.forceTrip=1;'
+                         'package.loaded.SLGMainController.__instanceDict.sendTSLGGetAvailHeroListReq(2792,3)')
+        dispatch = self.lua.eval('function(confirmed) return pcall(REA_AUTO_INFANTRY.hunt_dispatch,2792,303,411,2,2,1,20,101,191,confirmed) end')
+        self.assertFalse(dispatch(0)[0])
+        self.assertTrue(dispatch(1)[0])
+        self.assertEqual(self.lua.globals().Game.trips[1][7], 1)
+        self.assertFalse(dispatch(1)[0])
+        self.assertEqual(len(self.lua.globals().Game.trips), 1)
+
+    def test_order_check_requires_same_pending_hero_and_target(self):
+        """Only dismissal of the matching rejected departure can release its pending marker."""
+        self.prepare()
+        self.assertTrue(self.send()[0])
+        check = self.lua.eval('function(id,h,d) return pcall(REA_AUTO_INFANTRY.hunt_order_check,id,h,d) end')
+        self.assertFalse(check(2793, 303, 1)[0])
+        self.assertFalse(check(2792, 304, 1)[0])
+        self.assertTrue(check(2792, 303, 0)[0])
+        self.assertTrue(check(2792, 303, 1)[0])
+        self.assertFalse(check(2792, 303, 0)[0])
+        self.assertEqual(len(self.lua.globals().Game.trips), 1)
 
     def test_unavailable_hero_reports_unsent_without_setting_submission(self):
         """A real pre-send cooldown race returns a typed status, permitting only a newly checked departure."""

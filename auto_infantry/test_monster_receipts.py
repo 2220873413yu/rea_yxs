@@ -66,6 +66,27 @@ class MonsterReceiptTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in c.hunt_call.call_args_list],
                          ['hunt_status', 'hunt_query', 'hunt_status', 'hunt_cancel_query'])
 
+    def test_territory_prompt_during_hero_query(self):
+        """Reproduce a successful detail and a missing hero notification with a matching 6011 reply."""
+        c = Connection()
+        sent = bytes.fromhex('010ae81003')
+        refused = bytes.fromhex('01177b110ae82003')
+        c.response_log = Mock()
+        c.response_log.drain.side_effect = [[], self.log(11012, sent, refused).drain(), []]
+        c.refresh_heroes = Mock()
+        pending = dict(target_id=2792, detail_seq=1, available_seq=0, ready=False, detail_ret=0, available_ret=-999)
+        ready = dict(pending, ready=True, detail_seq=2, available_seq=1, available_ret=0)
+        metrics = {'target': {'fresh': True}, 'own_state_fresh': True}
+        c.hunt_call = Mock(side_effect=[pending, 'sent', pending, 'cancelled', pending, 'prepared', ready, metrics, 'cancelled'])
+        action = Mock()
+        candidate = dict(target_id=2792, x=146, y=71)
+        with patch('hunt_prompt.capture_frame', return_value=b'before'), patch('hunt_prompt.new_prompt', return_value={'stock':1047}), \
+                patch('connection.time.monotonic', side_effect=[0,0,.3,.3,1,1]):
+            result = c.query_monster(2792, candidate=candidate, generation=5, order_action=action)
+        action.assert_called_once_with({'stock':1047}, 6011)
+        self.assertTrue(result['target']['march_order_confirmed'])
+        self.assertEqual([call.args[0] for call in c.hunt_call.call_args_list].count('hunt_query'), 1)
+
     def test_hunt_query_wire_ignores_unowned_and_ambiguous_refusals(self):
         """Unowned, duplicate, or wrong-aim activity cannot become a rejected target."""
         sent = b'\x01' + (2792).to_bytes(2, 'big') + b'\x10\x03'
@@ -104,6 +125,35 @@ class MonsterReceiptTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):log.wait_hunt(303,2792,timeout=0)
         with self.assertRaises(TimeoutError):log.wait_hunt_skip(123,2792,timeout=0)
         log.drain.assert_not_called()
+
+    def test_order_confirmation_only_once_after_rejection(self):
+        """Require a new prompt, an enabled callback and a second matching receipt without resending."""
+        target = dict(target_id=2792, detail_seq=1, available_seq=1, x=146, y=71)
+        formation = dict(hero_id=303, soldier_id=411, followers=2)
+        for enabled, prompt, accepted in [(False, None, False), (True, None, False),
+                                           (True, {'stock': 7}, False), (True, {'stock': 7}, True)]:
+            with self.subTest(enabled=enabled, prompt=prompt, accepted=accepted):
+                connection = Connection()
+                connection.response_log = Mock()
+                connection.response_log.drain.return_value = []
+                connection.hunt_call = Mock(return_value='hunt_departure_submitted')
+                connection.refresh_heroes = Mock()
+                second = {'army_id': 123} if accepted else HuntRejected(6011)
+                connection.response_log.wait_hunt.side_effect = [HuntRejected(6011), second]
+                action = Mock()
+                with patch('hunt_prompt.capture_frame', return_value=b'before') as capture, \
+                        patch('hunt_prompt.new_prompt', return_value=prompt):
+                    args = (target, formation, 20, 1, action if enabled else None)
+                    if accepted:
+                        receipt, _ = connection.dispatch_hunt(*args)
+                        self.assertTrue(receipt['march_order_confirmed'])
+                    else:
+                        with self.assertRaises(HuntRejected):
+                            connection.dispatch_hunt(*args)
+                    self.assertEqual(capture.call_count, int(enabled))
+                    self.assertEqual(action.call_count, int(enabled and bool(prompt)))
+                    calls = [call.args[0] for call in connection.hunt_call.call_args_list]
+                    self.assertEqual(calls.count('hunt_dispatch'), 1)
 
     def test_explicit_native_unsent_status_never_waits_for_a_receipt(self):
         """The connection distinguishes native no-send returns from ambiguous transport failures."""
