@@ -2,7 +2,8 @@
 import time
 from contextlib import nullcontext
 
-from collection_wakeup import CollectionWakeup
+from collection_wakeup import CollectionWakeup, ReadRetry
+from connection import refresh_planning_roster
 from game_log import HuntQueryRejected
 from monster import HuntOptions, HuntReplan, MarchOrderEmpty, default_formation, ordered_targets, ring_for
 from hunt_prompt import tap_prompt
@@ -33,6 +34,7 @@ class MonsterService:
         self.poll_due = 0
         self.signature = None
         self.wakeup = CollectionWakeup()
+        self.retry = ReadRetry()
         self.candidates = None
         self.home = None
         self.hero_signature = None
@@ -48,7 +50,7 @@ class MonsterService:
         self.search_paused = False
 
     def switch(self, enabled, options=None):
-        """Start a new search run or revoke commands while retaining accepted armies."""
+        """Cancel old retry deadlines on every switch while retaining accepted armies."""
         with self.owner.guard:
             if enabled:
                 if self.uncertain:
@@ -68,6 +70,7 @@ class MonsterService:
             self.restored_schedule_options = None
             self.due = 0 if self.enabled else float('inf')
             self.wakeup = CollectionWakeup()
+            self.retry.reset()
             self.candidates = None
             self.waiting.clear()
             self.search_paused = False
@@ -82,9 +85,10 @@ class MonsterService:
                 self.owner.connection.set_hunt_enabled(self.enabled)
 
     def request_check(self):
-        """Retry temporarily blocked targets while preserving confirmed weak coordinates."""
+        """Cancel the backoff for an explicit recheck while preserving confirmed weak coordinates."""
         with self.owner.guard:
             if self.enabled:
+                self.retry.reset()
                 self.search_paused = False
                 self.wakeup.pending = True
                 self.candidates = None
@@ -215,7 +219,7 @@ class MonsterService:
                                          'server_now_ms': schedule['server_now_ms']})
 
     def tick(self, connection):
-        """Track existing armies and search with confirmed capacity; isolate rejected pre-departure target reads."""
+        """Check skip permission before any combat action and track confirmed armies throughout backoff."""
         if self.owner.closing.is_set():
             return
         self.scheduled_start_tick(connection, time.monotonic())
@@ -227,23 +231,35 @@ class MonsterService:
             now = time.monotonic()
             self.poll(connection, now)
             with self.owner.guard:
-                if not self.alive(epoch) or not self.wakeup.begin(now, self.due):
+                if not self.alive(epoch):
+                    return
+                if self.retry.consume(now):
+                    self.search_paused = False
+                    self.wakeup.pending = True
+                elif self.retry.at is not None and not self.active:
+                    # A local map change cannot bypass the delay. Active armies still get their checks.
+                    return
+                if not self.wakeup.begin(now, self.due):
                     return
                 self.due = float('inf')
-            roster = connection.refresh_heroes()
+            roster = refresh_planning_roster(connection, HuntReplan)
             self.owner.publish(hero_roster=roster)
             schedule = connection.hunt_call('hunt_schedule')
             with self.owner.guard:
                 if not self.alive(epoch):
                     return
                 self.due = self.wakeup.schedule(schedule, time.monotonic())
+            # An unavailable native skip must not become an attempted skip with an unknown outcome.
+            if schedule.get('can_skip') is not True:
+                self.publish_snapshot(schedule)
+                raise RuntimeError('游戏未确认跳过战斗权限，请核对月卡状态。本次未派兵或跳过战斗')
             if self.advance_armies(connection, schedule, epoch, generation) or not self.alive(epoch):
+                return
+            if self.retry.at is not None:
                 return
             if self.search_paused:
                 self.publish('新增搜索已暂停；已确认队伍继续跟踪，等待部队/英雄状态变化、刷新时刻或立即检查')
                 return
-            if not schedule['can_skip']:
-                raise RuntimeError('当前账号未具备游戏原生跳过战斗权限，未派出')
             if (not schedule['queue_known'] or not schedule['queue_free'] or
                     schedule['queue_used'] >= schedule['queue_limit']):
                 self.publish('出征额度已满或未知，地图刷新重扫待空位；等待服务器阶段时间或状态推送' if self.refresh.pending else
@@ -296,6 +312,9 @@ class MonsterService:
             self.publish(f"正在检查主城{ring}格内目标（{candidate['x']},{candidate['y']}），优先近处")
             connection.prepare_collection()
             self.attack_with_region_recheck(connection,candidate,schedule,epoch,generation)
+            with self.owner.guard:
+                if self.alive(epoch):
+                    self.retry.reset()
         except HuntQueryRejected as error:
             with self.owner.guard:
                 if not self.alive(epoch):
@@ -314,13 +333,19 @@ class MonsterService:
                 self.publish(f'{error}，未发送出征；{suffix}', action='hunt_query_rejected',
                              target_id=error.target_id, query=error.query, ret=error.ret,
                              request_sent=False, search_paused=paused)
-        except HuntReplan:
+        except HuntReplan as error:
             with self.owner.guard:
                 if not self.alive(epoch):return
-                self.search_paused=True
-                self.candidates=None
-                self.wakeup.pending=False
-            self.publish('派出前英雄或资料持续变化，暂停新增搜索；未发送出征，现有队伍继续跟踪，等待状态变化或立即检查')
+                if self.automatic_start_blocked():
+                    self.stop_on_error(epoch, error)
+                    return
+                self.search_paused = True
+                self.candidates = None
+                self.wakeup.pending = False
+                delay = self.retry.defer(time.monotonic())
+                self.publish(f'派队前复核未通过，未出征，{delay} 秒后重新核对；已有队伍继续跟踪',
+                             action='hunt_preflight_wait', reason=error.reason, retry_seconds=delay,
+                             request_sent=False, **error.timings)
         except RegionConflict as error:
             if self.automatic_start_blocked():
                 self.stop_on_error(epoch,error)
@@ -374,6 +399,7 @@ class MonsterService:
             self.discovery = MonsterDiscovery()
             self.waiting.clear()
             self.wakeup = CollectionWakeup()
+            self.retry.reset()
             self.search_paused = plan['search_paused']
             self.refresh = plan['refresh']
             self.auto_refresh = plan['auto_refresh']
@@ -392,24 +418,31 @@ class MonsterService:
             self.publish_snapshot(schedule)
 
     def attack_with_region_recheck(self,connection,candidate,schedule,epoch,generation):
-        """Repeat only an unsent target read once; restored-map failures and unknown actions never replay a departure."""
+        """Reselect once on a proven pre-send change. Already rechecked reads go straight to backoff."""
+        refresh_after_capture = False
         for attempt in range(2):
             if not self.alive(epoch):return
             try:
                 scope=connection.hunt_target_region(candidate,self.options.radius,generation) if 'logic_x' in candidate else nullcontext()
-                with scope:self.attack_candidate(connection,candidate,schedule,epoch,generation)
+                with scope:
+                    self.attack_candidate(connection, candidate, schedule, epoch, generation, refresh_after_capture)
                 return
             except RegionRestoreConflict:raise
-            except HuntReplan:
-                if attempt or self.automatic_start_blocked():raise
-                connection.refresh_heroes()
-                self.publish('派出前英雄或资料已变化，重新核对并选人一次；未发送出征请求')
+            except HuntReplan as error:
+                if attempt or error.rechecked or self.automatic_start_blocked():raise
+                self.publish('派出前英雄或资料已变化，重新核对并选人一次；未发送出征请求',
+                             action='hunt_preflight_recheck', reason=error.reason,
+                             request_sent=False, **error.timings)
+                # Load the region and capture the baseline before starting the three-second clock.
+                refresh_after_capture = self.options.use_march_order
+                if not refresh_after_capture:
+                    refresh_planning_roster(connection, HuntReplan)
             except RegionConflict:
                 if attempt or self.automatic_start_blocked():raise
                 self.publish('目标区域有变化，重新核对一次；不复用旧详情或阵容')
 
-    def attack_candidate(self, connection, candidate, schedule, epoch, generation):
-        """Requery a catalog target, reset the read-failure streak, and preserve guarded departure receipts."""
+    def attack_candidate(self, connection, candidate, schedule, epoch, generation, refresh_after_capture=False):
+        """Keep the recheck's hero refresh adjacent to its query and retain the single-confirmation guard."""
         if not self.alive(epoch):
             return
         def handle_order(prompt, ret):
@@ -424,7 +457,8 @@ class MonsterService:
         try:
             if self.options.use_march_order:
                 metrics = connection.query_monster(candidate['target_id'], order_action=handle_order,
-                                                   candidate=candidate, generation=generation)
+                                                   candidate=candidate, generation=generation,
+                                                   refresh_first=refresh_after_capture)
             else:
                 metrics = connection.query_monster(candidate['target_id'])
         except MarchOrderEmpty:

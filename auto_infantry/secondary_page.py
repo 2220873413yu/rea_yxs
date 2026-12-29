@@ -19,7 +19,7 @@ from controller import owned_soldiers
 from hero_panel import HeroPanel
 from instance_config import PRIMARY_DEVICE, assistant_log_path, instance_directory, role_preferences
 from league_panel import LeaguePanel
-from login_session import account_label
+from login_session import account_label, instance_title
 from monster_panel import MonsterPanel
 from report_panel import ReportPanel
 from units import UNIT_NAMES
@@ -366,12 +366,13 @@ class SecondaryPage(ttk.Frame):
         self.update_controls()
 
     def apply_event(self, event):
-        """Apply current-epoch state without updating any Tk variables on the first tab."""
+        """Keep the second title and controls scoped to this device's current session."""
         if 'device_directory' in event:
             self.directory = event['device_directory']
             return
         if event.get('process_stopped'):
             self.reset_role()
+            self.notebook.tab(self, text='雷电 1 · 已断开')
             self.busy = False
             if not self.status.get().startswith('雷电连接未建立'):
                 self.status.set('雷电 1 后台已退出，点「重新读取」再次连接。')
@@ -407,10 +408,8 @@ class SecondaryPage(ttk.Frame):
         if 'profiles' in event:
             self.profiles = event['profiles']
         if 'account' in event:
-            label = account_label(event['account'])
-            self.account.set(label)
-            nickname = label.removeprefix('当前角色：').split(' · ', 1)[0]
-            self.notebook.tab(self, text='雷电 1 · ' + nickname if event['account'].get('logged_in') else '雷电 1 · 未登录')
+            self.account.set(account_label(event['account']))
+            self.notebook.tab(self, text=instance_title(1, event['account']))
         if 'account_status' in event:
             self.account.set(event['account_status'])
         if 'instance_scope' in event:

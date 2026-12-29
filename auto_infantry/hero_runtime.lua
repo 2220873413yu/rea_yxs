@@ -63,7 +63,8 @@ function api.note_army_push(army)
  activityPushSeq=activityPushSeq+1
 end
 
--- Read one hero and its response generations. Use the three-second guard unless a read-only caller supplies a window in milliseconds.
+-- Preserve signed ages from the same check so a clock rollback can be distinguished from expiry.
+-- Dispatch still requires the three-second guard unless a read-only caller supplies a window in ms.
 local function snapshot(heroId,maxAgeMs)
  heroId=heroId or 303
  assert(type(heroId)=='number' and heroId==math.floor(heroId) and heroId>0 and heroId<=10000000, 'Invalid hero identifier')
@@ -110,7 +111,8 @@ local function snapshot(heroId,maxAgeMs)
   end
  end
  local found=type(hero)=='table' and type(hero[2])=='number' and type(hero[3])=='number' and hero[3]>=0
- local age=math.max(now-heroSeen,now-armySeen)
+ local heroAge,armyAge=now-heroSeen,now-armySeen
+ local age=math.max(heroAge,armyAge)
  local fresh=heroSeq>0 and armySeq>0 and age>=0 and age<=(maxAgeMs or 3000)
  local name=heroNames[heroId] or tostring(heroId)
  if found and not heroNames[heroId] then
@@ -141,6 +143,7 @@ local function snapshot(heroId,maxAgeMs)
   hero_state=found and hero[2] or -1, finish_ms=found and hero[3] or 0,
   remaining_ms=found and math.max(0,hero[3]-now) or 0, items=items:getItemCount(70291),
   hero_seq=heroSeq,army_seq=armySeq,speed_seq=speedSeq,
+  hero_age_ms=heroSeq>0 and heroAge or -1,army_age_ms=armySeq>0 and armyAge or -1,
   speed_ret=type(speed)=='table' and speed[1] or -999,
   speed_kind=type(speed)=='table' and speed[2] or -1,
   speed_type=type(speed)=='table' and speed[3] or -1,

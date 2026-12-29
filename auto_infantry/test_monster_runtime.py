@@ -139,6 +139,73 @@ class MonsterLuaTests(unittest.TestCase):
         """Deliver new owned hero/army and exact monster read responses before a formation decision."""
         self.lua.execute('Game.finish=0;'+change+';REA_AUTO_INFANTRY.hero_refresh();REA_AUTO_INFANTRY.hero_list();REA_AUTO_INFANTRY.hunt_query(2792)')
 
+    def load_sanguo(self):
+        """Bind both production modules to a 165 by 164 world with no native skip permission."""
+        self.lua.execute('''
+        REA_AUTO_INFANTRY.hunt_close()
+        local mm=CSLTypes.ModelManager.sharedInstance()
+        local main=mm:getModel('main')
+        main.mMapConfigID=4
+        main.getSignedMapTypeID=function() return 4 end
+        local cache=mm:getModel('map').mInViewDataChunkCacheManager
+        cache.mtNewPlay_Map={[1]=4,[10]=165,[11]=164,[20]='00:00:00|03:00:00|24:00:00'}
+        CSLTypes.SLGMapUtils.logicToDisplay=function(pos) return {pos[1],164-pos[2]} end
+        Game.skipAllowed=false
+        ''')
+        for script in ('hero_runtime.lua', 'collection_runtime.lua', 'monster_runtime.lua'):
+            self.lua.execute(Path(__file__).with_name(script).read_text(encoding='utf-8'))
+
+    def test_sanguo_collection_load_and_restore_without_hunting(self):
+        """Exercise the shared region state, collection query, exact read and original-view restoration."""
+        self.load_sanguo()
+        original = json.loads(self.lua.execute('return REA_AUTO_INFANTRY.hunt_region_state()'))
+        self.lua.execute('REA_AUTO_INFANTRY.collect_region_query(100,45)')
+        rows = json.loads(self.lua.execute('return REA_AUTO_INFANTRY.collect_region_read(1,100,45)'))
+        self.assertEqual((rows[0]['x'], rows[0]['y'], rows[0]['kind']), (101, 105, 3))
+        self.lua.execute('REA_AUTO_INFANTRY.hunt_region_query(99,62)')
+        restored = json.loads(self.lua.execute('return REA_AUTO_INFANTRY.hunt_region_state()'))
+        self.assertEqual((restored['view_x'], restored['view_y']), (original['view_x'], original['view_y']))
+        self.assertFalse(self.lua.execute('return pcall(REA_AUTO_INFANTRY.collect_region_read,1,100,45)')[0])
+        self.assertEqual(len(self.lua.globals().Game.trips), 0)
+        self.assertEqual(self.lua.globals().Game.skipCalls, 0)
+
+    def test_sanguo_native_scope_and_skip_permission(self):
+        """Read the native clock and scan bounds, and enforce skip permission at the final fake departure."""
+        self.load_sanguo()
+        watch = json.loads(self.lua.execute('return REA_AUTO_INFANTRY.hunt_watch(80)'))
+        self.assertIn('03:00:00', watch['refresh_times'])
+        regions = json.loads(self.lua.execute('return REA_AUTO_INFANTRY.hunt_scan_plan(80)'))['regions']
+        self.assertTrue(regions)
+        self.assertTrue(all(0 <= r['x'] < 165 and 0 <= r['y'] < 164 for r in regions))
+        self.assertFalse(self.lua.execute('return pcall(REA_AUTO_INFANTRY.hunt_region_query,165,164)')[0])
+        self.prepare()
+        schedule = json.loads(self.lua.execute('return REA_AUTO_INFANTRY.hunt_schedule()'))
+        self.assertFalse(schedule['can_skip'])
+        send = self.lua.eval('function() return pcall(REA_AUTO_INFANTRY.hunt_dispatch,2792,303,411,2,1,1,20,101,105) end')
+        ok, message = send()
+        self.assertFalse(ok)
+        self.assertIn('skip permission', message)
+        self.assertEqual(len(self.lua.globals().Game.trips), 0)
+        self.lua.execute('Game.skipAllowed=true')
+        self.assertEqual(send(), (True, 'hunt_departure_submitted'))
+        self.assertEqual(len(self.lua.globals().Game.trips), 1)
+
+    def test_unknown_or_changed_map_still_blocks_region_and_hunt(self):
+        """An unsupported world or a replaced map must never send a view or monster query."""
+        for change in ('unknown', 'm.getSignedMapTypeID=function() return 4 end', 'm.mTSLGLoginMapRsp={}', 'm.mMapConfigID=4'):
+            with self.subTest(change=change):
+                self.setUp()
+                if change == 'unknown':
+                    self.lua.execute("REA_AUTO_INFANTRY.hunt_close();local m=CSLTypes.ModelManager.sharedInstance():getModel('main');"
+                                     "m.getSignedMapTypeID=function() return 99 end")
+                    self.lua.execute(Path(__file__).with_name('monster_runtime.lua').read_text(encoding='utf-8'))
+                else:
+                    self.lua.execute("local m=CSLTypes.ModelManager.sharedInstance():getModel('main');"+change)
+                self.assertFalse(self.lua.execute('return pcall(REA_AUTO_INFANTRY.hunt_region_query,10,10)')[0])
+                self.assertFalse(self.lua.execute('return pcall(REA_AUTO_INFANTRY.hunt_query,2792)')[0])
+                self.assertIsNone(self.lua.globals().Game.regionRequests)
+                self.assertIsNone(self.lua.globals().Game.candidate)
+
     def test_region_query_uses_explicit_ranges_and_a_new_completed_load(self):
         """Even the same center needs a new native generation; another response cannot satisfy its read."""
         state=json.loads(self.lua.execute('return REA_AUTO_INFANTRY.hunt_region_state()'))
@@ -444,6 +511,48 @@ class MonsterLuaTests(unittest.TestCase):
         connection.dispatch_hunt.assert_called_once()
         self.assertEqual(connection.refresh_heroes.call_count,2)
         self.assertFalse(service.waiting)
+
+    def test_two_slow_captures_refresh_between_baseline_and_query_before_single_departure(self):
+        """Two 1.6 s captures exhaust the old roster. A fresh retry must send exactly once in fake Lua."""
+        self.prepare()
+        api = self.lua.globals().REA_AUTO_INFANTRY
+        candidate = json.loads(api.hunt_metrics())['target']
+        connection = Connection()
+        connection.response_log = Mock()
+        connection.response_log.drain.return_value = []
+        owner = Mock(guard=threading.RLock(), closing=threading.Event(), connection=connection)
+
+        def call(operation, arguments=(), generation=None, hero_id=1):
+            """Route all reads and final checks to the isolated game, without loading any emulator."""
+            result = api[operation](*arguments)
+            return json.loads(result) if operation in ('hunt_status', 'hunt_metrics') else result
+
+        def refresh():
+            """Only acknowledge a busy hero after the fake game actually received a departure."""
+            if len(self.lua.globals().Game.trips):
+                self.lua.execute('Game.ownArmy={[1]=10,[4]=2,[5]=3,[6]=2792,[15]={[1]=303}};Game.busy=true')
+            api.hero_refresh()
+            return json.loads(api.hero_list())
+
+        def capture():
+            """Charge each separate prompt baseline to the fake server clock."""
+            self.lua.globals().Game.time += 1600
+            return b'frame'
+
+        connection.hunt_call = call
+        connection.refresh_heroes = refresh
+        connection.response_log.wait_hunt.return_value = dict(army_id=10, hero_id=303, target_id=2792)
+        service = MonsterService(owner)
+        service.switch(True, HuntOptions(20, True))
+        with patch('hunt_prompt.capture_frame', side_effect=capture), patch('monster_service.tap_prompt') as tap:
+            service.attack_with_region_recheck(connection, candidate, {}, service.epoch, connection.hunt_generation)
+        rechecks = [e.kwargs for e in owner.publish.call_args_list if e.kwargs.get('action') == 'hunt_preflight_recheck']
+        self.assertEqual([e['hero_age_ms'] for e in rechecks], [3200])
+        self.assertEqual(rechecks[0]['reason'], 'own_expired')
+        self.assertEqual(len(self.lua.globals().Game.trips), 1)
+        self.assertIn(10, service.active)
+        connection.response_log.wait_hunt.assert_called_once_with(303, 2792)
+        tap.assert_not_called()
 
     def test_query_suppression_does_not_consume_manual_or_collection_traffic(self):
         """Matching reads stay background-only; after cleanup unrelated original callbacks remain intact."""

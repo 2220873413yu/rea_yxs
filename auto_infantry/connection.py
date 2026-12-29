@@ -35,24 +35,44 @@ BALANCE_STATE_ERRORS = {
     'Army state is unconfirmed for resource balancing': 'army_unconfirmed',
 }
 COLLECTION_SCHEDULE_FLAGS = re.compile(
-    r'Fresh army state is required for collection scheduling \[fresh=(true|false) army_known=(true|false)\]')
+    r'Fresh army state is required for collection scheduling \[fresh=(true|false) army_known=(true|false)\]'
+    r'(?: \[reason=(clock_rollback|expired|missing_snapshot|army_unknown) hero_ms=(-?\d+) army_ms=(-?\d+)\])?')
 
 
 def read_collection_schedule(connection, stage, *, request_sent=False):
-    """Record the failed snapshot flags and call stage, then preserve the existing stop behavior."""
+    """Only a failed planning read may rebuild the round. Never retry receipt or reconnect checks."""
     try:
         return connection.collection_call('collect_schedule')
     except Exception as error:
         match = COLLECTION_SCHEDULE_FLAGS.search(str(error))
+        if not match:
+            raise
+        details = (dict(reason=match[3], hero_age_ms=int(match[4]), army_age_ms=int(match[5]))
+                   if match[3] else {})
         publish = getattr(connection, 'on_collection_schedule_failure', None)
-        if match and publish is not None:
+        if publish is not None:
             try:
                 publish(action='collection_schedule_failed', stage=stage, request_sent=request_sent,
-                        fresh=match[1] == 'true', army_known=match[2] == 'true', max_age_ms=15000)
+                        fresh=match[1] == 'true', army_known=match[2] == 'true', max_age_ms=15000, **details)
             except OSError:
                 # A log write failure must not replace the original collection failure.
                 pass
+        if not request_sent and stage in ('round_start', 'after_resource_balance'):
+            reason = match[3] or ('army_unknown' if match[2] == 'false' else 'stale_snapshot')
+            raise CollectionReplan('采集排程数据暂未通过校验，未派队', reason=reason) from error
         raise
+
+
+class RosterExpired(RuntimeError):
+    """New roster responses were observed but failed the time guard. No retry permission is implied."""
+
+
+def refresh_planning_roster(connection, replan):
+    """Only convert stale reads at explicit pre-departure sites, never during receipt verification."""
+    try:
+        return connection.refresh_heroes()
+    except RosterExpired as error:
+        raise replan('英雄或部队数据刷新时已过期，未派队', 'roster_stale') from error
 
 
 class GameVersionError(RuntimeError):
@@ -78,6 +98,24 @@ local worldUid=type(rsp)=='table' and type(rsp[5])=='table' and rsp[5][1]
 local same=uid and worldUid and uid[1]==worldUid[1] and uid[2]==worldUid[2] and uid[3]==worldUid[3] and uid[4]==worldUid[4]
 local ready=not not (same and main.mIsMapLoaded==true and rsp[1]==0 and stage~='LoginStage' and stage~='MainHallSceneStage')
 return string.format('{"ready":%s,"stage":"%s"}',tostring(ready),stage)
+'''
+
+
+WORLD_NAME_SOURCE = '''
+-- Only the loaded world's own configuration may supply a title. A previous map can still be cached.
+local mm=CSLTypes.ModelManager.sharedInstance()
+local main=mm:getModel(CSLTypes.SLGMainModel)
+if not main or not main.mIsMapLoaded then return '' end
+local map=mm:getModel(CSLTypes.SLGMapObjectModel)
+local cache=map and map.mInViewDataChunkCacheManager
+local cfg=cache and cache.mtNewPlay_Map
+if cfg and main.mMapConfigID and cfg[1]==main.mMapConfigID and type(cfg[3])=='string' and #cfg[3]>0 then
+ local ok,name=pcall(function() return CSLTypes.YXSUtils.GBK2UTF8(cfg[3]) end)
+ if ok and type(name)=='string' and #name>0 then return name end
+end
+-- These are map types verified on the two clients, independent of emulator number and server map ID.
+local names={[1]='西游幻境',[4]='三国战纪'}
+return names[main:getSignedMapTypeID()] or ''
 '''
 
 
@@ -213,7 +251,7 @@ class Connection:
         return value
 
     def open(self, on_status=None, cancel=None, on_account=None, hunt_resume=None):
-        """Install fresh account APIs only after map readiness, with all spending gates closed."""
+        """Publish the role first, then its verified world on initial entry and reconnect."""
         try:
             if hunt_resume is None:
                 self.attach()
@@ -232,12 +270,12 @@ class Connection:
                 self.update_role_owner()
             if SECONDARY and not self.role_id:
                 raise RuntimeError('无法核对第二台雷电的当前账号')
-            if on_account is not None:
-                on_account({**self.login_call(), 'profile_id': self.role_id})
             self.reconnect_key = uuid.uuid4().hex
             source = 'local reconnectKey=' + json.dumps(self.reconnect_key) + '\n' + (ROOT / 'hunt_reconnect_runtime.lua').read_text(encoding='utf-8')
             self.script.exports_sync.query(source)
             self.script.exports_sync.bindsession(True)
+            if on_account is not None:
+                on_account({**self.login_call(), 'profile_id': self.role_id, 'world_name': self.current_world_name()})
             self.script.exports_sync.query('if REA_CITY_GARRISON then REA_CITY_GARRISON.close();REA_CITY_GARRISON=nil end;'
                                            'if REA_PLAYER_ASSAULT then REA_PLAYER_ASSAULT.close();REA_PLAYER_ASSAULT=nil end;'
                                            'if REA_AUTO_INFANTRY and REA_AUTO_INFANTRY.beacon_close then REA_AUTO_INFANTRY.beacon_close() end;'
@@ -275,6 +313,18 @@ class Connection:
             release_role(self.role_handle)
             self.role_handle, self.role_id = handle, role_id
 
+    def current_world_name(self):
+        """Read the bound map's display name once. Missing display metadata must not block gameplay."""
+        try:
+            with self.lock:
+                name = self.script.exports_sync.query(WORLD_NAME_SOURCE).strip()
+            if name and name.isprintable() and len(name) <= 24 and '\ufffd' not in name:
+                return name
+        except Exception:
+            # Older builds may lack the map-name field. Normal session checks remain in effect.
+            pass
+        return '地图未知'
+
     def current_map_scope(self):
         """Read the already-bound role's world identity for local preference storage."""
         source = ('local main=CSLTypes.ModelManager.sharedInstance():getModel(CSLTypes.SLGMainModel);'
@@ -305,9 +355,9 @@ class Connection:
                 if on_status is not None:
                     on_status('地图已加载，正在查询当前登录账号的数据…')
                 return
-            message = ('当前在游戏大厅，请进入西游幻境并等待地图加载；助手正在等待，自动功能关闭'
+            message = ('当前在游戏大厅，请进入世界模式并等待地图加载，自动功能关闭'
                        if state['stage'] == 'MainHallSceneStage' else
-                       '正在等待西游幻境地图加载；自动功能关闭，不会操作游戏')
+                       '正在等待世界地图加载，自动功能关闭，不会操作游戏')
             if on_status is not None and message != previous:
                 on_status(message)
             previous = message
@@ -340,7 +390,7 @@ class Connection:
                 states = {unit: self.call('status', unit) for unit in UNIT_NAMES}
                 return states[411]
             time.sleep(.15)
-        raise TimeoutError('兵营初始化查询超时，未收到新的成功响应；请确认已进入西游幻境并加载完成')
+        raise TimeoutError('兵营初始化查询超时，未收到新的成功响应，请确认世界地图已加载完成')
 
     def set_enabled(self, enabled, units=(411,), use_training_speed=False):
         """Authorize training and optional item use separately; master-off revokes both immediately."""
@@ -379,7 +429,7 @@ class Connection:
         return self._refresh_heroes('hero_list', 303, timeout)
 
     def _refresh_heroes(self, operation, hero_id, timeout):
-        """Wait for both response generations, sharing the same freshness rule for lists and individuals."""
+        """Distinguish expired new generations from a timeout without authorizing retries after spending."""
         before = self.hero_call(operation, hero_id=hero_id)
         self.hero_call('hero_refresh')
         deadline = time.monotonic() + timeout
@@ -387,7 +437,7 @@ class Connection:
             state = self.hero_call(operation, hero_id=hero_id)
             if state['hero_seq'] > before['hero_seq'] and state['army_seq'] > before['army_seq']:
                 if not state['fresh']:
-                    raise RuntimeError('英雄状态刷新耗时过长，暂不恢复')
+                    raise RosterExpired('英雄状态刷新耗时过长，暂不恢复')
                 return state
             time.sleep(0.15)
         raise TimeoutError('英雄或部队查询超时，自动恢复已停止')
@@ -437,7 +487,7 @@ class Connection:
                 'collect_balance_state'} else result
 
     def _read_collection_balance(self, cancelled, stage):
-        """Refresh once for a missing or stale snapshot and label an unresolved read by stage."""
+        """Retry balance once or request a fresh plan if the replacement roster itself is stale."""
         roster = None
         for attempt in (1, 2):
             if cancelled():
@@ -454,13 +504,14 @@ class Connection:
             if cancelled():
                 raise InterruptedError('采集已关闭，停止分配')
             try:
-                roster = self.refresh_heroes()
+                roster = refresh_planning_roster(self, CollectionReplan)
             except (TimeoutError, subprocess.TimeoutExpired) as error:
                 raise CollectionBalanceUnavailable(stage, reason) from error
 
     def collection_balance(self, cancelled):
         """Estimate existing ordinary trips once per decision, then reconcile stock and armies after the reads.
 
+        Expired activity during reconciliation invalidates the entire plan before departure.
         The existing resource query supplies each resident's server maximum or a marching hero's
         target-specific load. All spending gates stay unchanged; this method owns no timer.
         """
@@ -482,7 +533,7 @@ class Connection:
             raise InterruptedError('采集已关闭，停止分配')
         if queried:
             try:
-                roster = self.refresh_heroes()
+                roster = refresh_planning_roster(self, CollectionReplan)
             except (TimeoutError, subprocess.TimeoutExpired) as error:
                 raise CollectionBalanceUnavailable('final_snapshot', 'army_unconfirmed') from error
         snapshot, refreshed = self._read_collection_balance(cancelled, 'final_snapshot')
@@ -498,7 +549,7 @@ class Connection:
             self.hunt_generation = self.script.exports_sync.sethuntenabled(bool(enabled))
 
     def hunt_call(self, operation, arguments=(), generation=None, hero_id=1):
-        """Gate numeric hunting operations and refresh once only for explicit pre-send stale guards."""
+        """Refresh explicit pre-send guards once. Only the read-only schedule may defer a failed refresh."""
         readable = {'hunt_candidates', 'hunt_schedule', 'hunt_watch', 'hunt_status', 'hunt_metrics',
                     'hunt_scan_plan', 'hunt_region_state', 'hunt_region_read', 'hunt_refresh_clock'}
         operations = readable | {'hunt_query', 'hunt_cancel_query', 'hunt_dispatch', 'hunt_ack', 'hunt_resume', 'hunt_release',
@@ -520,9 +571,14 @@ class Connection:
                 # Never retry a dispatch, transport timeout, server refusal or ambiguous skip.
                 guard = {'hunt_schedule': 'Fresh own-army response required',
                          'hunt_skip': 'Fresh busy hero required'}.get(operation)
+                if attempt and operation == 'hunt_schedule' and guard in str(error):
+                    raise HuntReplan('打野部队状态仍未确认', 'schedule_stale', rechecked=True) from error
                 if attempt or guard is None or guard not in str(error):
                     raise
-                self.refresh_heroes()
+                if operation == 'hunt_schedule':
+                    refresh_planning_roster(self, HuntReplan)
+                else:
+                    self.refresh_heroes()
 
     def _load_hunt_region(self, x, y, timeout=6, generation=None, collection_generation=None):
         """Await the matching new response within one bounded deadline, tolerating interleaved foreign areas."""
@@ -600,10 +656,19 @@ class Connection:
             with self._hunt_region_scope(target['logic_x'], target['logic_y'], generation):
                 yield
 
-    def query_monster(self, target_id, timeout=6, *, order_action=None, candidate=None, generation=None):
-        """Refresh stale reads once. A confirmed territory prompt owns exactly one query and departure."""
+    def query_monster(self, target_id, timeout=6, *, order_action=None, candidate=None, generation=None,
+                      refresh_first=False):
+        """Take the prompt baseline before refreshing heroes, keeping screenshot time out of a recheck."""
+        started = time.perf_counter()
+        capture_ms = 0
         for attempt in range(2):
-            before = hunt_prompt.capture_frame() if order_action else None
+            before = None
+            if order_action:
+                capture_started = time.perf_counter()
+                before = hunt_prompt.capture_frame()
+                capture_ms += round((time.perf_counter() - capture_started) * 1000)
+            if refresh_first:
+                refresh_planning_roster(self, HuntReplan)
             try:
                 metrics = self._query_monster_once(target_id, timeout)
             except HuntQueryRejected as rejection:
@@ -612,12 +677,21 @@ class Connection:
                 return self._confirm_query_order(candidate, before, generation, order_action, timeout)
             own_fresh = metrics['own_state_fresh']
             if own_fresh and metrics['target']['fresh']:
+                if order_action:
+                    metrics['target']['query_capture_ms'] = capture_ms
                 return metrics
             if attempt:
-                raise RuntimeError('打野查询数据持续过期，未出征；请检查游戏响应是否缓慢')
-            if not own_fresh:
-                self.refresh_heroes()
-            # The hero refresh can outlive target freshness: require another exact-target reply too.
+                ages = metrics.get('ages', {})
+                reason = 'target_expired' if own_fresh else 'own_expired'
+                if metrics.get('army_known') is False:
+                    reason = 'army_unknown'
+                elif any(age < 0 for age in ages.values()):
+                    reason = 'clock_rollback'
+                raise HuntReplan('打野查询数据持续过期，未出征', reason, rechecked=True,
+                                 query_capture_ms=capture_ms, query_ms=round((time.perf_counter()-started)*1000),
+                                 **ages)
+            # Always reacquire the exact target after refreshing own activity.
+            refresh_first = not own_fresh
 
     def _confirm_query_order(self, candidate, before, generation, order_action, timeout):
         """Wait for the game's own follow-up after one 6011 confirmation, without resending the hero query."""
@@ -699,11 +773,13 @@ class Connection:
             self.hunt_call('hunt_cancel_query')
 
     def dispatch_hunt(self, target, formation, radius, generation, order_action=None):
-        """Bind a confirmed army, allowing one opt-in game prompt only after an attributed rejection."""
+        """Measure the final check separately. Only a typed unsent result can authorize replanning."""
         if self.response_log is None:
             self.response_log = GameResponseLog(ADB)
         confirmed = target.get('march_order_confirmed') is True
+        started = time.perf_counter()
         before = hunt_prompt.capture_frame() if order_action is not None and not confirmed else None
+        capture_ms = round((time.perf_counter() - started) * 1000) if before is not None else 0
         self.response_log.drain()
         hero_id, target_id = formation['hero_id'], target['target_id']
         try:
@@ -713,10 +789,24 @@ class Connection:
         except Exception as error:
             if fence_rejected(error):raise SessionUnsent(str(error)) from error
             raise
-        if outcome in ('hunt_replan:hero','hunt_replan:stale','hunt_replan:action'):
+        age = re.fullmatch(r'hunt_replan:(own|target)_age:(-?\d+):(-?\d+)', str(outcome))
+        if age or outcome in ('hunt_replan:hero', 'hunt_replan:stale', 'hunt_replan:action',
+                              'hunt_replan:army_unknown', 'hunt_replan:hero_missing'):
             if confirmed:
                 raise RuntimeError('疾行令确认后出征条件变化，已取消本次派队')
-            raise HuntReplan('打野英雄或资料已变化，原生确认尚未发送出征请求')
+            timings = dict(query_capture_ms=target.get('query_capture_ms', 0), dispatch_capture_ms=capture_ms,
+                           preflight_ms=round((time.perf_counter()-started)*1000))
+            if age:
+                first, second = int(age[2]), int(age[3])
+                if age[1] == 'own':
+                    timings.update(hero_age_ms=first, army_age_ms=second)
+                else:
+                    timings.update(detail_age_ms=first, available_age_ms=second)
+                reason = 'clock_rollback' if min(first, second) < 0 else age[1] + '_expired'
+            else:
+                code = outcome.split(':')[1]
+                reason = {'hero': 'hero_busy', 'action': 'action_busy', 'stale': 'target_expired'}.get(code, code)
+            raise HuntReplan('打野英雄或资料已变化，尚未发送出征请求', reason, **timings)
         try:
             receipt = self.response_log.wait_hunt(hero_id, target_id)
         except HuntRejected as rejection:
@@ -972,12 +1062,12 @@ class Connection:
         return {'rows': list(found.values()), 'regions_loaded': loaded, 'regions_checked': checked}
 
     def query_collection_candidate(self, target_id):
-        """Drain old traffic before refreshing activity, then read the target without a second pre-query drain."""
+        """Drain old traffic before reading activity. Stale planning data may restart selection."""
         roster = None
         def refresh_activity():
-            """Start the short eligibility window only after slow historical log preparation has finished."""
+            """Require a new roster after log preparation before the resource query is allowed."""
             nonlocal roster
-            roster = self.refresh_heroes()
+            roster = refresh_planning_roster(self, CollectionReplan)
         metrics = self.query_collection(target_id, before_query=refresh_activity)
         return metrics, roster
 

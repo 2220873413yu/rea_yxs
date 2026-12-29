@@ -22,7 +22,7 @@ def connection_lost(error):
 
 
 def recovery_plan(worker, connection, error):
-    """Keep the original task intent and unknown-result flags without retaining a live connection."""
+    """Keep indefinite pauses only. A timed preflight wait expires during the reconnect delay."""
     if not connection_lost(error) or not connection.process_identity or not connection.reconnect_key:
         return None
     hunt = worker.hunt
@@ -42,7 +42,8 @@ def recovery_plan(worker, connection, error):
             'options': hunt.options, 'active': deepcopy(hunt.active),
             'ignored': set(hunt.ignored), 'completed': set(hunt.completed), 'home': hunt.home,
             'query_rejected': set(hunt.query_rejected),
-            'refresh_round': hunt.refresh_round, 'enabled': hunt.enabled, 'search_paused': hunt.search_paused,
+            'refresh_round': hunt.refresh_round, 'enabled': hunt.enabled,
+            'search_paused': hunt.search_paused and hunt.retry.at is None,
             'scheduled': scheduled, 'auto_refresh': deepcopy(hunt.auto_refresh),
             'auto_start_pending': hunt.auto_start_epoch is not None, 'refresh': deepcopy(hunt.refresh),
         } if not blocked and (hunt.enabled or scheduled) else None,

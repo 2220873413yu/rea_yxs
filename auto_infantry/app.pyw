@@ -20,7 +20,7 @@ from league_panel import LeaguePanel
 from beacon_panel import BeaconPanel
 from battle_mode_panel import BattleModePanel
 from collection_display import display_time
-from login_session import LoginSession, account_label
+from login_session import LoginSession, account_label, instance_title
 from account_dialog import AccountDialog
 from trial_panel import TrialPanel
 from report_panel import ReportPanel
@@ -76,7 +76,7 @@ class App:
         self.selections = {unit: tk.BooleanVar(value=unit == 411) for unit in UNIT_NAMES}
         self.counts = {unit: tk.StringVar(value='正在读取…') for unit in UNIT_NAMES}
         self.stock = tk.StringVar(value='五分钟训练加速：正在读取…')
-        self.status = tk.StringVar(value='请保持游戏在西游幻境中，正在连接…')
+        self.status = tk.StringVar(value='请保持游戏在世界地图中，正在连接…')
         style = ttk.Style()
         style.configure('Title.TLabel', font=('Microsoft YaHei UI', 15, 'bold'))
         style.configure('TLabel', font=('Microsoft YaHei UI', 10))
@@ -167,7 +167,7 @@ class App:
                   foreground='#666666', font=('Microsoft YaHei UI', 9)).pack(anchor='w', pady=(5, 0))
         self.root.protocol('WM_DELETE_WINDOW', self.close)
         self.connect()
-        self.root.after(100, self.poll)
+        self.poll_job = self.root.after(100, self.poll_tick)
 
     def open_emulator_settings(self):
         """Save the next launch's emulator selection without retargeting active workers."""
@@ -261,8 +261,9 @@ class App:
         self.request_session('connect')
 
     def clear_account_views(self):
-        """Remove all old account snapshots and switches while retaining explicit saved selection settings."""
+        """Clear the old tab title and role snapshots before another session can supply a new map."""
         self.ready = False
+        self.workspace.tab(self.primary_page, text='雷电 0')
         self.trial_exclusive = False
         self.player_panel.clear()
         self.league_members_panel.clear()
@@ -731,8 +732,15 @@ class App:
         except Exception as error:
             self.gem_swap_panel.status.set('英雄名未解析：' + str(error).splitlines()[0][:200])
 
+    def poll_tick(self):
+        """Keep one timer for both tab and task updates, even if events are drained manually."""
+        self.poll_job = None
+        self.poll()
+        if not self.closing:
+            self.poll_job = self.root.after(100, self.poll_tick)
+
     def poll(self):
-        """Render scoped worker events, including server-confirmed city progress and spending results."""
+        """Render current-session events and clear the primary map title when its connection fails."""
         try:
             while True:
                 event = self.events.get_nowait()
@@ -783,17 +791,17 @@ class App:
                 elif 'frida_needed' in event:
                     self.frida_download_button.pack_forget()
                 if 'account' in event:
-                    label = account_label(event['account'])
-                    self.account_status.set(label)
+                    self.account_status.set(account_label(event['account']))
                     self.primary_profile_id = event['account'].get('profile_id')
-                    name = label.removeprefix('当前角色：').split(' · ', 1)[0]
-                    self.workspace.tab(self.primary_page, text='雷电 0 · ' + name if event['account'].get('logged_in') else '雷电 0')
+                    self.workspace.tab(self.primary_page, text=instance_title(0, event['account']))
                 if 'account_status' in event:
                     self.account_status.set(event['account_status'])
                 if 'profiles' in event and self.accounts_dialog is not None and self.accounts_dialog.winfo_exists():
                     self.accounts_dialog.refresh(event['profiles'])
                 if 'ready' in event:
                     self.ready = event['ready']
+                    if not self.ready and 'error' in event:
+                        self.workspace.tab(self.primary_page, text='雷电 0 · 已断开')
                 if event.get('city_repair_stopped'):
                     self.battle_mode_panel.repair.set(False)
                     if not self.ready:
@@ -947,14 +955,15 @@ class App:
                 self.update_controls()
         except queue.Empty:
             pass
-        if not self.closing:
-            self.root.after(100, self.poll)
 
     def close(self):
-        """Disable every independent action gate before closing the visible control window."""
+        """Cancel the UI timer and disable all action gates before destroying the Tk window."""
         if self.closing:
             return
         self.closing = True
+        if self.poll_job is not None:
+            self.root.after_cancel(self.poll_job)
+            self.poll_job = None
         self.close_secondary()
         self.cancel_reconnect('助手已退出')
         self.battle_chat.close()

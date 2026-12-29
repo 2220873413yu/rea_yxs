@@ -102,8 +102,8 @@ class MonsterServiceTests(unittest.TestCase):
         self.assertEqual(self.c.dispatch_hunt.call_args.args[1]['hero_id'],305)
         self.assertIn(10,self.service.active)
 
-    def test_persistent_unsent_race_pauses_search_without_unknown_action_latch(self):
-        """Two pre-send rejections keep the master and existing armies, without automatic third attempts."""
+    def test_persistent_unsent_race_backs_off_before_a_fresh_search(self):
+        """Two unsent checks start a capped backoff. A recovered candidate gets exactly one departure."""
         self.c.dispatch_hunt.side_effect=HuntReplan('unsent')
         self.tick(100)
         self.assertTrue(self.service.enabled);self.assertFalse(self.service.uncertain)
@@ -111,6 +111,54 @@ class MonsterServiceTests(unittest.TestCase):
         self.assertFalse(self.service.automatic_start_blocked())
         self.tick(102)
         self.assertEqual(self.c.dispatch_hunt.call_count,2)
+        self.assertEqual(self.service.retry.at, 105)
+        for now, delay in ((105, 15), (120, 30), (150, 60), (210, 60)):
+            self.tick(now)
+            self.assertEqual(self.service.retry.at, now + delay)
+        self.c.dispatch_hunt.side_effect = None
+        self.tick(269)
+        self.assertEqual(self.c.dispatch_hunt.call_count, 10)
+        self.tick(270)
+        self.assertEqual(self.c.dispatch_hunt.call_count, 11)
+        self.assertIn(10, self.service.active)
+        self.assertFalse(self.service.search_paused)
+        self.assertEqual(self.service.retry.failures, 0)
+
+    def test_active_team_arrival_is_processed_during_search_backoff(self):
+        """A pending search retry must never delay an existing team's stage deadline or submit twice."""
+        self.tick(100)
+        self.service.retry.defer(100)
+        self.service.search_paused = True
+        self.schedule.update(queue_used=1, queue_free=False, stages=[
+            dict(army_id=10, hero_id=303, target_id=1, aim=3, state=3, end_ms=1006000)])
+        self.tick(101)
+        self.tick(102)
+        self.c.skip_hunt.assert_called_once()
+        self.c.dispatch_hunt.assert_called_once()
+        self.assertEqual(self.service.retry.at, 105)
+
+    def test_timed_retry_is_cancelled_on_stop_or_manual_check(self):
+        """A finished query recheck must not start another immediate pair or outlive the user switch."""
+        self.c.query_monster.side_effect = HuntReplan('过期', 'own_expired', rechecked=True, hero_age_ms=3600)
+        self.tick(100)
+        self.c.query_monster.assert_called_once()
+        self.assertEqual(self.service.retry.at, 105)
+        self.assertEqual(self.owner.publish.call_args.kwargs['hero_age_ms'], 3600)
+        self.service.request_check()
+        self.tick(101)
+        self.assertEqual(self.service.retry.at, 106)
+        self.service.switch(False)
+        self.tick(107)
+        self.assertEqual(self.c.query_monster.call_count, 2)
+        self.c.dispatch_hunt.assert_not_called()
+
+    def test_opt_in_refresh_is_moved_after_baseline_on_replan(self):
+        """The second attempt lets the connection capture before requesting a fresh roster."""
+        self.service.switch(True, HuntOptions(20, True))
+        self.c.dispatch_hunt.side_effect = [HuntReplan('unsent'), self.c.dispatch_hunt.return_value]
+        self.tick(100)
+        self.assertEqual([c.kwargs['refresh_first'] for c in self.c.query_monster.call_args_list], [False, True])
+        self.assertIn(10, self.service.active)
 
     def call(self, op, arguments=()):
         """Return local watch and fresh server schedules; all mutation seams are separately mocked."""
@@ -293,6 +341,20 @@ class MonsterServiceTests(unittest.TestCase):
             self.setUp();self.schedule.update(change);self.tick(100)
             self.c.dispatch_hunt.assert_not_called();self.c.query_monster.assert_not_called()
             self.c.query_hunt_region.assert_not_called()
+
+    def test_unavailable_skip_permission_does_not_mark_arrived_army_as_attempted(self):
+        """A missing native permission stops only the hunt before marking or sending a skip."""
+        self.tick(100)
+        self.schedule.update(can_skip=False, stages=[dict(army_id=10, hero_id=303, target_id=1, aim=3,
+                                                          state=3, end_ms=0)])
+        self.service.request_check()
+        self.tick(102)
+        self.c.skip_hunt.assert_not_called()
+        self.assertFalse(self.service.active[10]['skip_attempted'])
+        self.assertFalse(self.service.automatic_start_blocked())
+        self.assertFalse(self.service.enabled)
+        self.assertIn('跳过战斗权限', self.owner.publish.call_args.kwargs['hunt_status'])
+        self.c.set_collection_enabled.assert_not_called()
 
     def test_uncertain_send_and_skip_cannot_be_repeated(self):
         """An ambiguous departure disables this run and refuses rearming; an ambiguous skip is marked first."""

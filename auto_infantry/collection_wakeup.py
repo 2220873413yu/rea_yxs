@@ -1,4 +1,32 @@
-"""Wake collection on server stage deadlines or passive hints, without periodic server polling."""
+"""Wake on server stages, push hints or a one-shot retry of a failed pre-departure read."""
+
+
+class ReadRetry:
+    """Back off only after a proven unsent failure. Each enabled run owns its own deadline."""
+
+    DELAYS = (5, 15, 30, 60)
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        """Cancel pending work on a switch, manual check or successful recovery."""
+        self.at = None
+        self.failures = 0
+
+    def defer(self, now):
+        """Schedule a single fresh check from monotonic time without sleeping the shared worker."""
+        delay = self.DELAYS[min(self.failures, len(self.DELAYS) - 1)]
+        self.failures += 1
+        self.at = now + delay
+        return delay
+
+    def consume(self, now):
+        """Fire once while retaining the failure count until a normal check succeeds."""
+        if self.at is None or now < self.at:
+            return False
+        self.at = None
+        return True
 
 
 class CollectionWakeup:

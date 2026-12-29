@@ -12,15 +12,29 @@ from hunt_reconnect import log_reconnect
 from instance_config import INSTANCE_DIRECTORY
 
 
-def account_label(state):
-    """Decode only the server nickname; native strings may be GBK rather than UTF-8."""
-    if not state.get('logged_in'):
-        return '当前账号：未登录'
+def account_nickname(state):
+    """Decode the public nickname for both labels without parsing a formatted role description."""
     raw = bytes.fromhex(state.get('nickname_hex', ''))
     try:
-        name = raw.decode('utf-8')
+        return raw.decode('utf-8')
     except UnicodeDecodeError:
-        name = raw.decode('gb18030', errors='replace')
+        return raw.decode('gb18030', errors='replace')
+
+
+def instance_title(slot, state):
+    """Use only this session's world and nickname, even when the same emulator changes maps."""
+    prefix = f'雷电 {slot}'
+    if not state.get('logged_in'):
+        return f'{prefix} · 未登录'
+    world = state.get('world_name') or '等待地图'
+    return ' · '.join(filter(None, (prefix, world, account_nickname(state))))
+
+
+def account_label(state):
+    """Keep the full role, level and platform visible in the page header."""
+    if not state.get('logged_in'):
+        return '当前账号：未登录'
+    name = account_nickname(state)
     platform = {0: '微信', 1: 'QQ'}.get(state['open_platform'], '其他平台')
     mobile = {0: '安卓', 1: 'iOS'}.get(state['mobile_platform'], '未知系统')
     return f"当前角色：{name} · {state['level']}级 · {mobile} {platform}"
@@ -146,7 +160,7 @@ class LoginSession:
                     profile_id=selection if mode == 'account_switch' else None,
                     qr_context=qr_context)
                 sink.put({'account': state, 'profiles': self.store.list(),
-                          'status': '已登录并更新票据：' + record['name'] + '；自动功能全部关闭，请进入西游幻境'})
+                          'status': '已登录并更新票据：' + record['name'] + '；自动功能全部关闭，请进入世界模式'})
             with self.guard:
                 if cancel.is_set() or self.closed or epoch != self.epoch:
                     return

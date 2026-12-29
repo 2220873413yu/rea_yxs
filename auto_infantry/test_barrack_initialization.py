@@ -11,6 +11,55 @@ from connection import Connection
 from test_hero_runtime import MOCK_GAME
 
 
+class WorldNameTests(unittest.TestCase):
+    """Use a local map model only, with no game process or network requests."""
+
+    def test_map_title_follows_live_configuration_and_rejects_stale_names(self):
+        """Prefer the loaded map's title and never guess another map from the device index."""
+        lua = LuaRuntime()
+        lua.execute('''
+        world={mIsMapLoaded=true,mMapConfigID=8,getSignedMapTypeID=function() return 8 end}
+        map={mInViewDataChunkCacheManager={mtNewPlay_Map={8,0,'新地图'}}}
+        CSLTypes={SLGMainModel=world, SLGMapObjectModel=map,
+            ModelManager={sharedInstance=function() return {getModel=function(self,model) return model end} end},
+            YXSUtils={GBK2UTF8=function(value) return value end}}
+        ''')
+        connection = Connection()
+        connection.script = Mock()
+        connection.script.exports_sync.query.side_effect = lua.execute
+        self.assertEqual(connection.current_world_name(), '新地图')
+        lua.execute('world.mMapConfigID=4;world.getSignedMapTypeID=function() return 4 end')
+        self.assertEqual(connection.current_world_name(), '三国战纪')
+        lua.execute('map.mInViewDataChunkCacheManager=nil;world.getSignedMapTypeID=function() return 1 end')
+        self.assertEqual(connection.current_world_name(), '西游幻境')
+        lua.execute('world.getSignedMapTypeID=function() return 9 end')
+        self.assertEqual(connection.current_world_name(), '地图未知')
+        lua.execute('world.getSignedMapTypeID=function() return 4 end;world.mIsMapLoaded=false')
+        self.assertEqual(connection.current_world_name(), '地图未知')
+        connection.script.exports_sync.query.side_effect = RuntimeError('missing optional metadata')
+        self.assertEqual(connection.current_world_name(), '地图未知')
+
+    def test_world_title_only_published_after_binding_on_open_and_reconnect(self):
+        """A lobby event must not reuse the previous world, including after a native reconnect."""
+        for plan in (None, {'process': 1, 'key': 'test'}):
+            with self.subTest(reconnect=bool(plan)):
+                connection = Connection()
+                connection.attach = Mock()
+                connection.verify_reconnect_scope = Mock()
+                connection.script = Mock()
+                connection.wait_world_ready = Mock()
+                connection.login_call = Mock(return_value={'logged_in': True})
+                connection.update_role_owner = Mock()
+                connection.initialize_barracks = Mock(return_value={})
+                connection.city_repair_call = Mock()
+                connection.script.exports_sync.query.return_value = '三国战纪'
+                events = []
+                connection.open(on_account=events.append, hunt_resume=plan)
+                self.assertNotIn('world_name', events[0])
+                self.assertEqual(events[1]['world_name'], '三国战纪')
+                connection.script.exports_sync.bindsession.assert_called_once_with(True)
+
+
 class BarrackInitializationTests(unittest.TestCase):
     """Only a new successful read response may finish initialization; no spending is ever enabled."""
 

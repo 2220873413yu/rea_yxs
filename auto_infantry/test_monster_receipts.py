@@ -155,6 +155,41 @@ class MonsterReceiptTests(unittest.TestCase):
                     calls = [call.args[0] for call in connection.hunt_call.call_args_list]
                     self.assertEqual(calls.count('hunt_dispatch'), 1)
 
+    def test_slow_capture_precedes_hero_refresh_on_stale_query(self):
+        """The baseline stays per attempt and precedes the fresh roster on an opt-in recheck."""
+        c = Connection()
+        events = []
+        c.refresh_heroes = Mock(side_effect=lambda: events.append('refresh'))
+        reports = iter([{'own_state_fresh': False}, {'own_state_fresh': True, 'target': {'fresh': True}}])
+        c._query_monster_once = Mock(side_effect=lambda *_: events.append('query') or next(reports))
+        with patch('hunt_prompt.capture_frame', side_effect=lambda: events.append('capture') or b'frame'):
+            result = c.query_monster(2792, order_action=Mock())
+        self.assertEqual(events, ['capture', 'query', 'capture', 'refresh', 'query'])
+        self.assertIn('query_capture_ms', result['target'])
+
+    def test_final_age_diagnostic_and_confirmed_order_are_not_interchangeable(self):
+        """Only an unconfirmed unsent plan permits retry. A confirmed order never permits a second tap."""
+        c = Connection()
+        c.response_log = Mock()
+        c.hunt_call = Mock(return_value='hunt_replan:own_age:3150:3100')
+        target = dict(target_id=2792, detail_seq=1, available_seq=1, x=101, y=191)
+        formation = dict(hero_id=303, soldier_id=411, followers=2)
+        with self.assertRaises(HuntReplan) as caught:
+            c.dispatch_hunt(target, formation, 20, 8)
+        self.assertEqual(caught.exception.reason, 'own_expired')
+        self.assertEqual(caught.exception.timings['hero_age_ms'], 3150)
+        c.hunt_call.return_value = 'hunt_replan:target_age:-2:-1'
+        with self.assertRaises(HuntReplan) as caught:
+            c.dispatch_hunt(target, formation, 20, 8)
+        self.assertEqual(caught.exception.reason, 'clock_rollback')
+        target['march_order_confirmed'] = True
+        action = Mock()
+        with self.assertRaisesRegex(RuntimeError, '疾行令确认后') as caught:
+            c.dispatch_hunt(target, formation, 20, 8, action)
+        self.assertNotIsInstance(caught.exception, HuntReplan)
+        action.assert_not_called()
+        c.response_log.wait_hunt.assert_not_called()
+
     def test_explicit_native_unsent_status_never_waits_for_a_receipt(self):
         """The connection distinguishes native no-send returns from ambiguous transport failures."""
         c=Connection();c.response_log=Mock();c.hunt_call=Mock(return_value='hunt_replan:hero')

@@ -309,6 +309,16 @@ class CollectionLuaTests(unittest.TestCase):
         self.assertEqual(len(self.lua.globals().Game.trips), 0)
         self.assertEqual(len(self.lua.globals().Game.sends), 0)
 
+    def test_schedule_reports_signed_ages_from_the_failed_snapshot(self):
+        """Backward server time and an expired roster fail closed with distinct diagnostics."""
+        self.prepare()
+        for delta, reason in ((-1, 'clock_rollback'), (15001, 'expired')):
+            self.lua.globals().Game.time = 1000000 + delta
+            ok, error = self.lua.execute('return pcall(REA_AUTO_INFANTRY.collect_schedule)')
+            self.assertFalse(ok)
+            self.assertIn(f'[reason={reason} hero_ms={delta} army_ms={delta}]', error)
+        self.assertEqual(len(self.lua.globals().Game.trips), 0)
+
     def test_schedule_exports_raw_server_deadlines_without_resource_speed_math(self):
         """Use native deadlines for up to 15 seconds without extending the hero freshness guard."""
         self.prepare()

@@ -29,7 +29,7 @@ class MonsterPanel(ttk.LabelFrame):
         self.march_toggle.pack(side='left', padx=16)
         self.check = ttk.Button(row, text='立即检查', command=on_check, state='disabled')
         self.check.pack(side='right')
-        ttk.Label(self, text='从近到远查询区域并独立记录；满队暂停查询，仅有视野、空闲且胜券在握才按默认编队出征，到达后自动跳过战斗。',
+        ttk.Label(self, text='自动打野需要游戏的跳过战斗权限。由近到远查找野怪，满队暂停。仅对可见、空闲且胜券在握的目标按默认编队出征。',
                   wraplength=960, foreground='#666666').pack(anchor='w', pady=(4, 0))
         ttk.Label(self, textvariable=self.status, wraplength=960).pack(anchor='w')
         ttk.Label(self, textvariable=self.auto_hint, wraplength=960, foreground='#666666').pack(anchor='w')

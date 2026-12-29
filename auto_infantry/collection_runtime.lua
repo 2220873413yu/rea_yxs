@@ -39,12 +39,15 @@ function api.collect_push_status()
  return string.format('{"seq":%d}',pushSeq)
 end
 
--- Read server stage deadlines with a 15-second window and report both flags from the same failed snapshot.
+-- Keep the 15-second deadline guard and diagnose the exact failed read, without a second clock sample.
 function api.collect_schedule()
  local world=api.read_hero_state(nil,15000)
  if not (world.fresh and world.army_known) then
-  error(string.format('Fresh army state is required for collection scheduling [fresh=%s army_known=%s]',
-   tostring(world.fresh),tostring(world.army_known)))
+  local reason=not world.army_known and 'army_unknown' or
+   ((world.hero_seq==0 or world.army_seq==0) and 'missing_snapshot' or
+   (math.max(world.hero_age_ms,world.army_age_ms)<0 and 'clock_rollback' or 'expired'))
+  error(string.format('Fresh army state is required for collection scheduling [fresh=%s army_known=%s] [reason=%s hero_ms=%.0f army_ms=%.0f]',
+   tostring(world.fresh),tostring(world.army_known),reason,world.hero_age_ms,world.army_age_ms))
  end
  local rows={}
  local armies=main._myActionState[2]

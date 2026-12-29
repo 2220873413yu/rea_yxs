@@ -40,11 +40,13 @@ function bridge() {
 async function main() {
     let b = bridge();
     b.rpc.bindsession(true);
-    let guarded = b.rpc.query('return "first"');
+    let guarded = b.rpc.query('return "map name"');
     b.drain();
     await guarded;
-    assert.ok(b.sources().some(s => s.startsWith('assert(REA_HELPER_SESSION_VALID') && s.endsWith('return "first"')),
-        'A newly bound session must fence read-only operations too');
+    // The bridge captures a failure reason before asserting the result of the session check.
+    const mapRead = b.sources().find(s => s.endsWith('return "map name"'));
+    assert.match(mapRead, /^local valid,reason; if REA_HELPER_SESSION_VALID then valid,reason=REA_HELPER_SESSION_VALID\(\) end; assert\(valid,[^\n]+\nreturn "map name"$/,
+        'A bound session must be validated before reading a map title');
     b.rpc.bindsession(false);
     guarded = b.rpc.query('return "cleanup"');
     b.drain();

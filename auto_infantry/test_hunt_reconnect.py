@@ -100,6 +100,13 @@ class HuntReconnectTests(unittest.TestCase):
     def plan(self):
         return recovery_plan(self.owner, self.connection, RuntimeError('Account session changed'))['hunt']
 
+    def test_checkpoint_preserves_only_indefinite_pauses(self):
+        """A preflight delay must not become a permanent pause after a longer reconnect."""
+        self.hunt.search_paused = True
+        self.assertTrue(self.plan()['search_paused'])
+        self.hunt.retry.defer(100)
+        self.assertFalse(self.plan()['search_paused'])
+
     def test_checkpoint_requires_enabled_and_confirmed_result(self):
         self.assertEqual(self.plan()['ignored'], {(11, 12)})
         self.hunt.uncertain = True

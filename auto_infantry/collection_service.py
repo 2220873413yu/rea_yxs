@@ -5,9 +5,9 @@ import time
 from dataclasses import replace
 
 from collection import CollectionOptions, CollectionRun, CollectionReplan, CollectionBalanceUnavailable, collection_queue_reason, candidate_targets, best_collector, quantity_allowed, collection_slot_available, active_resource_targets, RESOURCE_NAMES
-from collection_wakeup import CollectionWakeup
+from collection_wakeup import CollectionWakeup, ReadRetry
 from collection_display import team_snapshot
-from connection import read_collection_schedule
+from connection import read_collection_schedule, refresh_planning_roster
 from game_log import CollectionRejected, ResourceMissing
 from resource_preferences import remove_coordinate
 from collection_balance import balanced_candidates, collection_resource_order
@@ -29,9 +29,10 @@ class CollectionService:
         self.read_retry_pending = False
         self.attributes_requested = threading.Event()
         self.wakeup = CollectionWakeup()
+        self.retry = ReadRetry()
 
     def switch(self, enabled, options=None):
-        """Freeze one user scope and revoke departures and recovery demand when its master is closed."""
+        """Replace the run and cancel any delayed preflight check from the previous switch."""
         with self.owner.guard:
             prior_enabled = self.enabled
             if enabled:
@@ -47,6 +48,7 @@ class CollectionService:
             self.preflight_replans = 0
             self.read_retry_pending = False
             self.wakeup = CollectionWakeup()
+            self.retry.reset()
             if self.owner.connection is not None and (prior_enabled or self.enabled):
                 self.owner.connection.set_collection_enabled(self.enabled)
             self.owner.sync_recovery_gate()
@@ -71,9 +73,11 @@ class CollectionService:
         return self.enabled and self.run is run and self.epoch == epoch and not self.owner.closing.is_set()
 
     def request_check(self):
-        """Allow an explicit user recheck without enabling collection or adding a repeating timer."""
+        """Let a manual check bypass the backoff without enabling a stopped run."""
         with self.owner.guard:
             if self.enabled:
+                self.retry.reset()
+                self.preflight_replans = 0
                 self.wakeup.pending = True
                 self.run.blocked.clear()
                 self.run.continuing_discovery = False
@@ -194,7 +198,7 @@ class CollectionService:
             return True
 
     def tick(self, connection):
-        """Check scarce resources before falling back, and stop when a departure cannot be confirmed."""
+        """Rebuild stale plans with a bounded delay, preserving the stop on uncertain departures."""
         with self.owner.guard:
             if not self.enabled or self.owner.closing.is_set():
                 return
@@ -205,16 +209,25 @@ class CollectionService:
             self.wakeup.poll(connection, time.monotonic())
             with self.owner.guard:
                 now = time.monotonic()
-                if not self.alive(run, epoch) or not self.wakeup.begin(now, self.due):
+                if not self.alive(run, epoch):
+                    return
+                # Coalesce pushes while waiting. Every retry starts with new hero and army responses.
+                if self.retry.at is not None:
+                    if not self.retry.consume(now):
+                        return
+                    self.wakeup.pending = True
+                if not self.wakeup.begin(now, self.due):
                     return
                 started_at = now
+                rechecking_plan = self.preflight_replans > 0
+                self.preflight_replans = 0
                 retrying_read = self.read_retry_pending
                 self.read_retry_pending = False
                 if not run.continuing_discovery:
                     run.scanned_regions.clear()
                 run.continuing_discovery = False
                 self.due = self.wakeup.next_deadline
-            roster = connection.refresh_heroes()
+            roster = refresh_planning_roster(connection, CollectionReplan)
             self.owner.publish(hero_roster=roster)
             queue = connection.collection_call('collect_status')
             schedule = read_collection_schedule(connection, 'round_start')
@@ -399,8 +412,11 @@ class CollectionService:
                 run.needs_recovery = False
                 self.due = self.wakeup.next_deadline
                 self.owner.sync_recovery_gate()
+                # Balance already attempted its own refresh. Never reuse its incomplete snapshot.
+                delay = self.retry.defer(time.monotonic())
                 self.owner.publish(action='collection_balance_wait', stage=error.stage, reason=error.reason,
-                                   request_sent=False, collection_status=f'{error}，本轮未派队；{self.schedule_status()}')
+                                   request_sent=False, retry_seconds=delay,
+                                   collection_status=f'{error}，本轮未派队，{delay} 秒后重新核对')
         except CollectionReplan as error:
             # Only a typed, definitely-unsent result reaches here; transport/receipt errors still stop below.
             with self.owner.guard:
@@ -409,17 +425,20 @@ class CollectionService:
                 run.plan = None
                 run.needs_recovery = False
                 self.owner.sync_recovery_gate()
-                if self.preflight_replans == 0:
+                delay = 0
+                if not rechecking_plan:
                     self.preflight_replans = 1
                     run.continuing_discovery = True
                     self.wakeup.pending = True
                     self.due = 0
                     message = str(error)+'；重新核对并选人一次'
                 else:
-                    self.preflight_replans = 0
                     self.wakeup.pending = False
-                    message = str(error)+'；本轮核对后仍未就绪，保持开启；' + self.schedule_status()
+                    delay = self.retry.defer(time.monotonic())
+                    message = f'{error}，保持开启，{delay} 秒后重新核对'
             self.owner.publish(action='collection_preflight_wait',preflight_reason=error.reason,
+                               request_sent=False, retry_seconds=delay,
+                               elapsed_ms=round((time.monotonic()-started_at)*1000),
                                preflight_recheck=self.preflight_replans,collection_status=message)
         except Exception as error:
             with self.owner.guard:
@@ -442,3 +461,9 @@ class CollectionService:
                     return
                 self.switch(False)
             self.owner.publish(collect_enabled=False, error=str(error), collection_status='采集已停止：' + str(error))
+        finally:
+            # A normal round (including a full queue) ends the streak. Old runs cannot reset a new one.
+            with self.owner.guard:
+                if (started_at is not None and self.alive(run, epoch) and self.retry.at is None
+                        and not self.preflight_replans):
+                    self.retry.reset()

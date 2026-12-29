@@ -7,6 +7,13 @@ MAX_HUNT_RADIUS = 200
 class HuntReplan(RuntimeError):
     """A native pre-send check proved no hunt request was submitted; fresh selection is permitted."""
 
+    def __init__(self, message, reason='preflight_changed', *, rechecked=False, **timings):
+        """Carry only the failed guard and millisecond timings. A completed recheck must back off."""
+        super().__init__(message)
+        self.reason = reason
+        self.rechecked = rechecked
+        self.timings = timings
+
 
 @dataclass(frozen=True)
 class HuntOptions:

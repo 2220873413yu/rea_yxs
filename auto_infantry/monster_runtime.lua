@@ -13,6 +13,7 @@ local ctrl=package.loaded.SLGMainController.__instanceDict
 local _,clock=debug.getupvalue(package.loaded.HeroPalaceItem.__instanceDict.Update,1)
 local encode=api.encode_flat_state
 local boundMap,boundConfig=main.mTSLGLoginMapRsp,main.mMapConfigID
+local typeKnown,boundType=pcall(function() return main:getSignedMapTypeID() end)
 local target,detail,available
 local detailSeq,availableSeq=0,0
 local detailAt,availableAt=-1e15,-1e15
@@ -31,11 +32,20 @@ local regionRaw=rawget(map,'loadViewData')
 local regionOriginal=map.loadViewData
 local regionWrapper
 
--- Refuse all operations after account/map replacement, including purely local candidate reads.
-local function world()
+-- Map types are independent of the emulator slot. Resource discovery uses only the region capability.
+local mapSupport={
+ [1]={region=true,hunt=true}, -- 西游幻境
+ [4]={region=true,hunt=true}, -- 三国战纪
+}
+
+-- Keep the same bound-map checks for shared views and hunts, but check their capabilities separately.
+local function world(feature)
  assert(main.mIsMapLoaded and main.mTSLGLoginMapRsp==boundMap and main.mMapConfigID==boundConfig,
   'World map changed; reconnect the helper')
- assert(main:getSignedMapTypeID()==1,'Hunting supports the verified Xiyou world only')
+ local support=typeKnown and mapSupport[boundType]
+ assert(support and support[feature or 'hunt'],
+  feature=='region' and '当前地图暂不支持跨区域查询' or '当前地图暂不支持自动打野')
+ assert(main:getSignedMapTypeID()==boundType,'World map changed; reconnect the helper')
 end
 
 -- Load class declarations without creating a scene or invoking a button.
@@ -142,16 +152,16 @@ local function regionView()
  error('Native regional view center unavailable')
 end
 
--- Old or same-center caches cannot satisfy a new request without a completed load generation.
+-- Read the shared view generation for resource discovery and hunting, even when hunting is off.
 function api.hunt_region_state()
- world();local x,y=regionView()
+ world('region');local x,y=regionView()
  return encode({seq=regionSeq,last_x=regionX,last_y=regionY,view_x=x,view_y=y,
   camera_x=map.screenCenter and map.screenCenter[1],camera_y=map.screenCenter and map.screenCenter[2]})
 end
 
--- Pass explicit ranges because optional argument marshaling can otherwise send0/0.
+-- Both features use the current map bounds and explicit view ranges, including during restoration.
 function api.hunt_region_query(x,y)
- world();local cfg=map.mInViewDataChunkCacheManager.mtNewPlay_Map
+ world('region');local cfg=map.mInViewDataChunkCacheManager.mtNewPlay_Map
  assert(type(x)=='number' and type(y)=='number' and x==math.floor(x) and y==math.floor(y) and
   x>=0 and y>=0 and x<cfg[10] and y<cfg[11],'Invalid regional query center')
  ctrl.sendTSLGViewInfoReq(nil,x,y,24,18)
@@ -182,9 +192,9 @@ function api.hunt_scan_plan(radius)
  return '{"regions":['..table.concat(rows,',')..']}'
 end
 
--- Share exact response attribution with saved-resource loading; validation itself never sends anything.
+-- Attribute the shared view by generation and center, independently of any combat permission.
 function api.hunt_region_assert(seq,x,y)
- world();local vx,vy=regionView()
+ world('region');local vx,vy=regionView()
  assert(regionSeq==seq and regionX==x and regionY==y and vx==x and vy==y,'HUNT_REGION_CONFLICT: Regional response changed')
  return 'region_confirmed'
 end
@@ -374,7 +384,7 @@ local function defaultFormation(h,theoretical)
   start_enabled=enabled,left=fake._soldierLeft:getNum(),right=fake._soldierRight:getNum()}
 end
 
--- Export target alternatives and distinguish expired own-state reads from real hero blockers.
+-- Return signed clock deltas for read-only diagnostics alongside the exact selection snapshot.
 function api.hunt_metrics()
  world();assert(detail and available and detail[1]==0 and available[1]==0,'Monster query was unsuccessful')
  assert(detail[2]==target and available[2]==target and available[3]==3,'Monster response target mismatch')
@@ -390,6 +400,8 @@ function api.hunt_metrics()
   name=quest and CSLTypes.YXSUtils.GBK2UTF8(quest[3]) or tostring(detail[3])}
  local ownState=api.read_hero_state()
  local ownStateFresh=ownState.fresh and ownState.army_known
+ local ages=encode({hero_age_ms=ownState.hero_age_ms,army_age_ms=ownState.army_age_ms,
+  detail_age_ms=now-detailAt,available_age_ms=now-availableAt})
  local rows={};local potential=false;local cooldown=0;local needsSoldiers=false
  local strengthKnown=fresh and available[4]:get_Count()>0
  local canWinFull=false
@@ -430,14 +442,15 @@ function api.hunt_metrics()
   for i=0,owned:get_Count()-1 do if not candidateIds[owned:get_Item(i)[1][3]] then missing=missing+1 end end
  else strengthKnown=false end
  if missing>0 then strengthKnown=false end
- return '{"target":'..encode(t)..',"own_state_fresh":'..tostring(ownStateFresh)..
+ return '{"target":'..encode(t)..',"ages":'..ages..',"own_state_fresh":'..tostring(ownStateFresh)..
+  ',"army_known":'..tostring(ownState.army_known)..
   ',"strength_known":'..tostring(strengthKnown)..',"can_win_full":'..tostring(canWinFull)..
   ',"candidate_heroes":'..available[4]:get_Count()..',"missing_heroes":'..missing..
   ',"potential":'..tostring(potential)..',"needs_soldiers":'..tostring(needsSoldiers)..',"cooldown_ms":'..string.format('%.0f',cooldown)..
   ',"formations":['..table.concat(rows,',')..']}'
 end
 
--- Submit native defaults only inside the validated scope, with capacity, strength and reservation guards.
+-- Report signed ages only before submission. Busy heroes stay distinct from expired snapshots.
 function api.hunt_dispatch(id,heroId,soldierId,n,expectedDetail,expectedAvailable,radius,x,y,confirmedOrder)
  world();radius=checkedRadius(radius);assert(not submitted,'A hunting departure is already uncertain')
  for _,a in pairs(active) do assert(a.hero_id~=heroId and a.target_id~=id,'Hunt hero or target is already reserved') end
@@ -445,7 +458,7 @@ function api.hunt_dispatch(id,heroId,soldierId,n,expectedDetail,expectedAvailabl
  local now=clock():GetCurrentServerTime()*1000
  assert(id==target and expectedDetail==detailSeq and expectedAvailable==availableSeq,'Hunt query generation changed')
  if not (now>=detailAt and now>=availableAt and now-detailAt<=3000 and now-availableAt<=3000) then
-  return 'hunt_replan:stale'
+  return string.format('hunt_replan:target_age:%.0f:%.0f',now-detailAt,now-availableAt)
  end
  assert(detail[4]==0 and visible(detail[6]) and idle(detail[6]),'Monster is hidden or occupied')
  local shown=CSLTypes.SLGMapUtils.logicToDisplay(detail[6])
@@ -455,7 +468,12 @@ function api.hunt_dispatch(id,heroId,soldierId,n,expectedDetail,expectedAvailabl
  local known,used,limit=combatQueue()
  assert(known and used<limit and main:checkMaxCombateArmyCount()==false,'Attack queues are full or unknown')
  local s=api.read_hero_state(heroId)
- if not (s.found and s.fresh and s.army_known and not s.busy and s.hero_state==0 and s.remaining_ms<=0) then
+ if not s.army_known then return 'hunt_replan:army_unknown' end
+ if not s.fresh then
+  return string.format('hunt_replan:own_age:%.0f:%.0f',s.hero_age_ms,s.army_age_ms)
+ end
+ if not s.found then return 'hunt_replan:hero_missing' end
+ if s.busy or s.hero_state~=0 or s.remaining_ms>0 then
   return 'hunt_replan:hero'
  end
  local armies=main._myActionState[2]

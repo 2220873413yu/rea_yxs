@@ -7,6 +7,7 @@ from unittest.mock import Mock, call, patch
 
 from collection import CollectionBalanceUnavailable, CollectionOptions, CollectionReplan, candidate_targets, best_collector, quantity_allowed, collection_slot_available, active_resource_targets
 from controller import Worker
+from connection import RosterExpired
 from test_hero_recovery import hero_state, hero_roster
 from game_log import GameResponseLog
 from game_log import ResourceMissing
@@ -252,17 +253,89 @@ class SharedRecoveryTests(unittest.TestCase):
         self.assertEqual(attempts,[303,305]);self.assertEqual(self.game.departures,[305])
         self.assertTrue(self.worker.collection.enabled)
 
-    def test_repeated_unsent_changes_wait_for_event_not_fixed_retries(self):
-        """Persistent preflight changes retain the master but stop automatic rechecks after one retry."""
+    def test_repeated_unsent_changes_back_off_and_reselect_once(self):
+        """Persistent unsent checks keep the master, coalesce pushes and never replay an earlier formation."""
         self.game.states[303]['remaining_ms']=0
+        original = self.game.dispatch_collection
         self.game.dispatch_collection=Mock(side_effect=CollectionReplan('definitely unsent'))
         self.start(normal=False)
         self.clock.return_value=101;self.worker.collection.tick(self.game)
-        for now in (102,103,9999):
+        for now in (102,103,105):
+            self.game.push_seq += 1
             self.clock.return_value=now;self.worker.collection.tick(self.game)
         self.assertTrue(self.worker.collection.enabled)
         self.assertEqual(self.game.dispatch_collection.call_count,2)
         self.assertEqual(self.game.departures,[])
+        self.game.dispatch_collection.side_effect = original
+        self.game.states[303].update(busy=True, hero_state=1)
+        self.clock.return_value = 106
+        self.worker.collection.tick(self.game)
+        self.assertEqual(self.game.departures, [305])
+        self.assertEqual(self.worker.collection.retry.failures, 0)
+
+    def test_expired_roster_replans_only_before_dispatch(self):
+        """The same stale read before and after submission must produce different recovery decisions."""
+        refresh = self.game.refresh_heroes
+        self.game.refresh_heroes = Mock(side_effect=RosterExpired('expired'))
+        self.start(normal=False)
+        self.assertTrue(self.worker.collection.enabled)
+        self.assertEqual(self.game.departures, [])
+        self.game.refresh_heroes.side_effect = refresh
+        dispatch = self.game.dispatch_collection
+
+        def submit_then_lose_roster(*args):
+            """The fake game accepted the trip before the activity check failed."""
+            dispatch(*args)
+            raise RosterExpired('expired')
+
+        self.game.dispatch_collection = submit_then_lose_roster
+        for now in (101, 106, 180):
+            self.clock.return_value = now
+            self.worker.collection.tick(self.game)
+        self.assertFalse(self.worker.collection.enabled)
+        self.assertTrue(self.worker.collection.uncertain)
+        self.assertIsNone(self.worker.collection.retry.at)
+        self.assertEqual(self.game.departures, [305])
+
+    def test_schedule_clock_rollback_recovers_without_a_push(self):
+        """Repeat the failed round-start guard twice, then require a new roster and a single departure."""
+        failure = RuntimeError('Fresh army state is required for collection scheduling [fresh=false army_known=true] '
+                               '[reason=clock_rollback hero_ms=-1 army_ms=-1]')
+        self.game.on_collection_schedule_failure = Mock()
+        self.game.refresh_heroes = Mock(wraps=self.game.refresh_heroes)
+        original = self.game.collection_call
+        self.game.collection_call = Mock(side_effect=[original('collect_status'), failure,
+                                                     original('collect_status'), failure])
+        self.start(normal=False)
+        self.clock.return_value = 101
+        self.worker.collection.tick(self.game)
+        self.assertTrue(self.worker.collection.enabled)
+        self.assertEqual(self.game.departures, [])
+        self.assertEqual(self.game.refresh_heroes.call_count, 2)
+        self.game.on_collection_schedule_failure.assert_called_with(
+            action='collection_schedule_failed', stage='round_start', request_sent=False,
+            fresh=False, army_known=True, max_age_ms=15000, reason='clock_rollback',
+            hero_age_ms=-1, army_age_ms=-1)
+        self.game.collection_call.side_effect = original
+        self.clock.return_value = 106
+        self.worker.collection.tick(self.game)
+        self.assertEqual(self.game.departures, [305])
+        self.assertGreater(self.game.refresh_heroes.call_count, 2)
+
+    def test_switch_off_cancels_schedule_retry(self):
+        """A revoked generation cannot wake to read another roster, recover a hero or dispatch."""
+        failure = RuntimeError('Fresh army state is required for collection scheduling [fresh=false army_known=true]')
+        self.game.collection_call = Mock(side_effect=[{}, failure, {}, failure])
+        self.start(normal=False)
+        self.clock.return_value = 101
+        self.worker.collection.tick(self.game)
+        self.assertEqual(self.worker.collection.retry.at, 106)
+        self.worker.switch_collection(False)
+        self.clock.return_value = 120
+        self.worker.collection.tick(self.game)
+        self.assertIsNone(self.worker.collection.retry.at)
+        self.assertEqual(self.game.collection_call.call_count, 4)
+        self.assertEqual(self.game.departures, [])
 
     def test_rejected_collection_stays_enabled_and_waits_for_recheck(self):
         """An attributed refusal clears uncertainty and leaves the rejected target for explicit recheck."""
@@ -497,8 +570,8 @@ class ResourceListServiceTests(unittest.TestCase):
 
     setUp = SharedRecoveryTests.setUp
 
-    def test_unconfirmed_balance_keeps_collection_on_until_a_new_push(self):
-        """An unconfirmed final read must not send a departure or start periodic server checks."""
+    def test_unconfirmed_balance_backs_off_until_a_new_snapshot(self):
+        """An unconfirmed final balance schedules only a delayed read, never a blind departure."""
         self.game = ListCollectionGame()
         self.worker.connection = self.game
         self.game.states[303]['remaining_ms'] = 0
@@ -507,13 +580,12 @@ class ResourceListServiceTests(unittest.TestCase):
         self.start_list()
         self.assertTrue(self.worker.collection.enabled)
         self.assertEqual(self.game.target_departures, [])
-        for now in (102, 110, 120):
+        for now in (102, 104):
             self.clock.return_value = now
             self.worker.collection.tick(self.game)
         self.game.collection_balance.assert_called_once()
         self.game.collection_balance.side_effect = balance
-        self.game.push_seq += 1
-        self.clock.return_value = 121
+        self.clock.return_value = 105
         self.worker.collection.tick(self.game)
         self.assertEqual(self.game.target_departures, [2])
 
