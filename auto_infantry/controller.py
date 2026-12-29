@@ -517,7 +517,7 @@ class Worker(threading.Thread):
                              action='collection_reconnect_blocked')
 
     def run(self):
-        """Serialize world features and main-city writes over one owned game connection."""
+        """Run all world features on one connection, isolating confirmed training resource failures."""
         connection = Connection()
         connection.on_collection_schedule_failure = self.publish
         run = None
@@ -677,7 +677,19 @@ class Worker(threading.Thread):
                         self.publish(enabled=False, status=str(error))
                         continue
                     except TrainingRejected as error:
-                        if action != 'train' or error.ret != 6015 or error.unit != unit:
+                        if action != 'train' or error.unit != unit:
+                            raise
+                        if error.ret == 6009:
+                            # A failed resource debit ends the entire selection, never a newer manual run.
+                            with self.guard:
+                                if self.enabled and self.epoch == run_epoch and not self.closing.is_set():
+                                    self.switch(False)
+                                    self.publish(enabled=False, action='training_resource_rejected', unit=unit,
+                                                 ret=error.ret, status=f'{UNIT_NAMES[unit]}训练消耗资源失败（6009），'
+                                                 '自动造兵已关闭。请核对资源后手动开启。')
+                            run = None
+                            continue
+                        if error.ret != 6015:
                             raise
                         # Never retry the rejected command. Confirm that this species really reached its cap.
                         state = connection.refresh(unit)

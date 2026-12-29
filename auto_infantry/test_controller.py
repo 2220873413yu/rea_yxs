@@ -128,15 +128,16 @@ class NaturalTrainingGame(FakeGame):
         return self.refresh(unit)
 
 
-def run_worker(game, selected, stop_after_action=False, event_hook=None, use_training_speed=True, clock=None):
-    """Run the real scheduler through completion or stop while substituting only its transport."""
+def run_worker(game, selected, stop_after_action=False, event_hook=None, use_training_speed=True, clock=None,
+               stop_on_training_off=True):
+    """Allow isolation tests to keep the real worker running after its training switch turns off."""
     events = []
 
     class Sink:
         """Drive a simulated user start and observe completion without a real desktop window."""
 
         def put(self, event):
-            """Start at ready, or shut down after completion, a failure, or a selected user stop."""
+            """Drive a user start and optionally stop the fixture when training alone finishes."""
             events.append({**event, 'master_at_event': worker.enabled})
             if event_hook is not None:
                 event_hook(event, worker, game)
@@ -145,7 +146,7 @@ def run_worker(game, selected, stop_after_action=False, event_hook=None, use_tra
             if stop_after_action and event.get('action'):
                 worker.switch(False)
                 worker.closing.set()
-            if event.get('enabled') is False:
+            if stop_on_training_off and event.get('enabled') is False:
                 worker.closing.set()
 
     worker = Worker(Sink())
@@ -315,6 +316,76 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(game.states[411]['count'] + game.states[411]['deployed'], 54)
         self.assertFalse(any('error' in event for event in events))
         self.assertFalse(worker.enabled)
+
+    def test_resource_rejection_stops_training_only_and_never_restarts_it(self):
+        """After a confirmed 6009, independent tasks still tick with the training gate closed."""
+        for speed, selected in ((False, (803,)), (True, (411, 803))):
+            with self.subTest(speed=speed, selected=selected):
+                unit = selected[0]
+                game = FakeGame()
+                game.action = Mock(side_effect=TrainingRejected(unit, 6009))
+                observations = []
+
+                def start_features(event, worker, current):
+                    """Observe several more scheduling cycles without a reconnect or a new start."""
+                    if not event.get('ready'):
+                        return
+                    services = (worker.hunt, worker.collection, worker.league, worker.beacon)
+                    for service in services:
+                        service.enabled = True
+                        service.tick = Mock()
+                    worker.hero_enabled = True
+                    worker.hero_tick = Mock(return_value=False)
+
+                    def observe_cycle(connection, delay):
+                        """Record live task progress before the test harness closes the connection."""
+                        observations.append((worker.enabled, current.closed, bool(current.allowed),
+                                             current.use_training_speed, worker.hero_enabled,
+                                             tuple(s.tick.call_count for s in services)))
+                        if len(observations) == 3:
+                            worker.closing.set()
+
+                    worker.wait_for_cycle = observe_cycle
+
+                worker, events = run_worker(game, selected, event_hook=start_features,
+                                            use_training_speed=speed, stop_on_training_off=False)
+                game.action.assert_called_once_with('train', unit)
+                self.assertEqual(len(observations), 3)
+                for observation in observations:
+                    self.assertEqual(observation[:5], (False, False, False, False, True))
+                for counts in zip(*(observation[5] for observation in observations)):
+                    self.assertLess(counts[0], counts[-1])
+                self.assertTrue(all(s.enabled for s in (worker.hunt, worker.collection, worker.league, worker.beacon)))
+                self.assertFalse(any(e.get('ready') is False or 'delayed_reconnect' in e for e in events))
+                stops = [e for e in events if e.get('enabled') is False]
+                self.assertEqual(len(stops), 1)
+                self.assertEqual((stops[0]['action'], stops[0]['ret'], stops[0]['unit']),
+                                 ('training_resource_rejected', 6009, unit))
+                self.assertIn(UNIT_NAMES[unit], stops[0]['status'])
+                self.assertIn('手动开启', stops[0]['status'])
+
+    def test_late_scout_resource_rejection_cannot_stop_manual_restart(self):
+        """A previous scout request can finish after the user has started a new archery run."""
+        game = FakeGame()
+        accept = game.action
+
+        def replace_run(event, worker, current):
+            """Simulate a manual off/on while the scout request awaits its receipt."""
+            if event.get('ready'):
+                def respond(action, unit):
+                    """Reject the previous request only, then accept the new selection."""
+                    if unit == 803:
+                        current.calls.append((action, unit))
+                        worker.switch(False)
+                        worker.switch(True, (412,), use_training_speed=True)
+                        raise TrainingRejected(unit, 6009)
+                    return accept(action, unit)
+                current.action = respond
+
+        worker, events = run_worker(game, (803,), event_hook=replace_run)
+        self.assertEqual(game.calls[:2], [('train', 803), ('train', 412)])
+        self.assertEqual(game.states[412]['count'], 54)
+        self.assertFalse(any(e.get('action') == 'training_resource_rejected' or 'error' in e for e in events))
 
     def test_confirmed_cap_rejection_does_not_stop_other_species_or_retry(self):
         """A racing6015 response is confirmed once; the rejected type waits while archers continue."""

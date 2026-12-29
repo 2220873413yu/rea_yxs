@@ -27,6 +27,14 @@ class TrainingReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'响应兵种'):
             self.log(unit=412).wait_training(411)
 
+    def test_resource_failure_belongs_to_the_requested_scout(self):
+        """A 6009 receipt has a known owner only after a matching training request."""
+        with self.assertRaises(TrainingRejected) as raised:
+            self.log(6009, sent_unit=803).wait_training(803)
+        self.assertEqual((raised.exception.unit, raised.exception.ret), (803, 6009))
+        with self.assertRaisesRegex(RuntimeError, '无法归属'):
+            self.log(6009, sent_unit=411).wait_training(803)
+
     def test_unknown_result_is_never_retried(self):
         """A timeout has no resend path and remains a conservative stop."""
         log=self.log()
